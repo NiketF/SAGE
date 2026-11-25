@@ -29,9 +29,12 @@ _DOTS_FRAMES = ("\u2009\u2009\u2009", "\u00b7\u2009\u2009", "\u00b7\u00b7\u2009"
 
 
 class AssistantPanel(ttk.Frame):
-    def __init__(self, parent: tk.Misc, on_question: Callable[[str, str], str | None]) -> None:
+    def __init__(self, parent: tk.Misc, on_question: Callable[[str, str], str | None], *, on_cancel=None) -> None:
         super().__init__(parent, style="Surface.TFrame")
         self.on_question = on_question
+        self.on_cancel=on_cancel
+        self.request_workflow="auto"
+        self._workflow_override=None
         self._busy = False
         self._cleanup_buttons = []
         self._reply_mark: str | None = None
@@ -45,13 +48,18 @@ class AssistantPanel(ttk.Frame):
         self._phase_index = 0
         self._dot_index = 0
         self._got_backend_status = False
+        self._facts_provider = None
+        self._facts_active = False
         self.columnconfigure(0, weight=1)
         self.rowconfigure(2, weight=1)
 
         # ── Section header ────────────────────────────────────────────
-        ttk.Label(self, text="Assistant", style="Section.TLabel", padding=(16, 12, 16, 10)).grid(
-            row=0, column=0, columnspan=2, sticky="ew"
-        )
+        header = ttk.Frame(self, style="Surface.TFrame")
+        header.grid(row=0, column=0, columnspan=2, sticky="ew")
+        ttk.Label(header, text="Assistant", style="Section.TLabel", padding=(16, 12, 8, 10)).pack(side="left")
+        self.model_status = tk.StringVar(value="Local AI: Loading")
+        ttk.Label(header, textvariable=self.model_status, style="SurfaceMuted.TLabel",
+                  padding=(0, 12, 16, 10)).pack(side="right")
         ttk.Separator(self, orient="horizontal").grid(row=1, column=0, columnspan=2, sticky="ew")
 
         # ── Transcript ────────────────────────────────────────────────
@@ -115,6 +123,21 @@ class AssistantPanel(ttk.Frame):
         footer.grid(row=4, column=0, columnspan=2, sticky="ew")
         footer.columnconfigure(0, weight=1)
 
+        workflow_bar=ttk.Frame(footer,style="Surface.TFrame")
+        workflow_bar.grid(row=6,column=0,sticky="ew",pady=(8,0))
+        workflow_bar.columnconfigure(0,weight=1)
+        self.semantic_text=tk.StringVar(value="Similarity search uses filenames, hierarchy and approved text only.")
+        self.semantic_label=ttk.Label(footer,textvariable=self.semantic_text,style="SurfaceMuted.TLabel",width=1)
+        self.semantic_label.grid(row=8,column=0,sticky="ew",pady=(4,0))
+        self.semantic_label.bind('<Configure>',lambda event:self.semantic_label.configure(wraplength=max(80,event.width)))
+        self.assess_button=ttk.Button(workflow_bar,text="Assess drive",command=lambda:
+            self._submit_action("Assess the scanned drive: space distribution, supported cleanup options, impact and conclusion.",workflow="assess"))
+        self.assess_button.grid(row=0,column=1,padx=(6,0))
+        self.stage_text=tk.StringVar(value="Ask naturally. SAGE resolves the target and scope automatically.")
+        self.stage_label=ttk.Label(footer,textvariable=self.stage_text,style="SurfaceMuted.TLabel",width=1)
+        self.stage_label.grid(row=7,column=0,sticky="ew",pady=(4,0))
+        self.stage_label.bind('<Configure>',lambda event:self.stage_label.configure(wraplength=max(80,event.width)))
+
         # Activity indicator
         self.activity = ttk.Frame(footer, style="Surface.TFrame")
         self.activity.grid(row=0, column=0, sticky="ew", pady=(0, 6))
@@ -123,9 +146,11 @@ class AssistantPanel(ttk.Frame):
                                      style="AccentMuted.TLabel", width=4)
         self._dots_label.pack(side="left")
         self.activity_text = tk.StringVar(value="Ready for your question.")
-        ttk.Label(self.activity, textvariable=self.activity_text, style="SurfaceMuted.TLabel").pack(
-            side="left", padx=(0, 8)
-        )
+        self._activity_label = ttk.Label(self.activity, textvariable=self.activity_text,
+                                         style="SurfaceMuted.TLabel", width=1, anchor="w", justify="left")
+        self._activity_label.pack(side="left", padx=(0, 8), fill="x", expand=True)
+        self.activity.bind("<Configure>", lambda event:
+                           self._activity_label.configure(wraplength=max(80,event.width-48)))
 
         self._selected_item: str | None = None
         self.selected_bar = ttk.Frame(footer, style="Surface.TFrame")
@@ -150,6 +175,13 @@ class AssistantPanel(ttk.Frame):
             row=0, column=1, padx=(8, 0)
         )
         self.quote_bar.grid_remove()
+
+        self.target_text=tk.StringVar(value='')
+        self.target_label=ttk.Label(footer,textvariable=self.target_text,style="SurfaceMuted.TLabel",width=1)
+        self.target_label.grid(row=4,column=0,sticky='ew',pady=(6,0))
+        self.target_label.bind('<Configure>',lambda event:self.target_label.configure(wraplength=max(80,event.width)))
+        self.reply_actions=ttk.Frame(footer,style="Surface.TFrame")
+        self.reply_actions.grid(row=5,column=0,sticky='ew',pady=(4,0))
 
         # Composer
         composer = ttk.Frame(footer, style="Surface.TFrame")
@@ -190,6 +222,8 @@ class AssistantPanel(ttk.Frame):
         self.ask_button = ttk.Button(btn_frame, text="Ask", style="Accent.TButton",
                                      command=self._submit, width=6)
         self.ask_button.grid(row=0, column=0, sticky="ew")
+        self.stop_button=ttk.Button(btn_frame,text="Stop",width=6,state="disabled",command=lambda:self.on_cancel() if self.on_cancel else None)
+        self.stop_button.grid(row=1,column=0,sticky="ew",pady=(6,0))
 
         ttk.Label(composer, text="Enter to send   ·   Shift+Enter for a new line", style="Hint.TLabel").grid(
             row=1, column=0, sticky="w", pady=(3, 0)
@@ -294,6 +328,27 @@ class AssistantPanel(ttk.Frame):
         self.selected_text.set(f"Selected: {path}")
         self.selected_bar.grid()
 
+    def set_reply_context(self, target, actions):
+        """Display engine-verified context; buttons reuse normal chat submission."""
+        self.target_text.set(target or '')
+        for child in self.reply_actions.winfo_children():child.destroy()
+        for index,action in enumerate(actions[:8]):
+            label=action['label'] if action['question']=='show more' else f"Choose {action['question']}"
+            ttk.Button(self.reply_actions,text=label,command=lambda q=action['question']:self._submit_action(q,workflow='next' if q=='show more' else 'auto')).grid(
+                row=index//4,column=index%4,padx=(0,4),pady=2,sticky='w')
+
+    def _submit_action(self, question, *, workflow="auto"):
+        if self._busy:return
+        # Preserve any unsent draft, and use exactly the same callback, quoting,
+        # request IDs and validation as a typed message.
+        draft=self.question.get('1.0','end-1c')
+        self.question.delete('1.0','end')
+        self.question.insert('1.0',question)
+        self._workflow_override=workflow
+        try:self._submit()
+        finally:self._workflow_override=None
+        self.question.insert('1.0',draft)
+
     def get_selected_item(self) -> str | None:
         return self._selected_item
 
@@ -355,8 +410,9 @@ class AssistantPanel(ttk.Frame):
 
     # ── AI response lifecycle ─────────────────────────────────────────
 
-    def begin_reply(self) -> None:
+    def begin_reply(self, facts_provider=None) -> None:
         self._hover_button.hide()
+        self.set_reply_context(None,[])
         self.write("SAGE", "")
         self._reply_mark = "assistant_reply"
         self.transcript.mark_set(self._reply_mark, "end-1c")
@@ -364,21 +420,32 @@ class AssistantPanel(ttk.Frame):
         self.transcript.mark_set("assistant_reply_end", "end-1c")
         self.transcript.mark_gravity("assistant_reply_end", "left")
         self._reply_buffer = ""
+        self._facts_provider = facts_provider
+        self._facts_active = False
         self._busy = True
         self._got_backend_status = False
         self._phase_index = 0
         self._dot_index = 0
         self.ask_button.configure(state="disabled")
+        self.stop_button.configure(state="normal" if self.on_cancel else "disabled")
+        self.assess_button.configure(state="disabled")
+        self.stage_text.set("Preparing your request…")
         self._started = time.monotonic()
-        self._set_thinking_phase(_THINKING_PHASES[0])
+        facts=self._facts_provider() if self._facts_provider else ()
+        if facts:
+            self._facts_active=True;self._phase_index=1
+        self._set_thinking_phase(facts[0] if facts else _THINKING_PHASES[0])
         self._animate()
         self._schedule_next_phase()
 
     def set_status(self, phase: str) -> None:
         """Called by the backend with a real stage update."""
         self._got_backend_status = True
-        self._phase = phase
-        # Don't override the cycling display text — _animate handles it
+        self.stage_text.set(phase)
+        if phase.startswith(('Explaining ','Finding ')):
+            self.target_text.set(phase)
+        if not self._facts_active:self._phase = phase
+        # The existing status channel remains separate from scan-fact presentation.
 
     def _set_thinking_phase(self, text: str) -> None:
         """Set the current thinking phase text (from cycling or backend)."""
@@ -398,13 +465,22 @@ class AssistantPanel(ttk.Frame):
         self._phase_job = None
         if not self._busy:
             return
-        self._phase_index = (self._phase_index + 1) % len(_THINKING_PHASES)
-        self._set_thinking_phase(_THINKING_PHASES[self._phase_index])
+        facts=self._facts_provider() if self._facts_provider else ()
+        if facts:
+            self._facts_active=True
+            self._set_thinking_phase(facts[self._phase_index % len(facts)])
+            self._phase_index+=1
+        else:
+            self._facts_active=False
+            self._set_thinking_phase("Working on your request…")
         self._schedule_next_phase()
 
     def _animate(self) -> None:
         if not self._busy:
             return
+        if self._facts_active and self._facts_provider:
+            facts=self._facts_provider()
+            if facts:self._phase=facts[(self._phase_index-1) % len(facts)]
         # Pulsing dots animation
         self._dots_var.set(_DOTS_FRAMES[self._dot_index % len(_DOTS_FRAMES)])
         self._dot_index += 1
@@ -432,6 +508,8 @@ class AssistantPanel(ttk.Frame):
             self._render_job = self.after(80, self._render_reply)
 
     def _render_reply(self, final: bool = False) -> None:
+        if self._render_job:
+            self.after_cancel(self._render_job)
         self._render_job = None
         if self._reply_mark is None:
             return
@@ -463,10 +541,18 @@ class AssistantPanel(ttk.Frame):
             self.after_cancel(self._spinner_job)
             self._spinner_job = None
         self._busy = False
+        self.clear_wait_facts()
         self._dots_var.set("")
         elapsed = time.monotonic() - self._started
         self.activity_text.set(f"Answered in {elapsed:.1f}s")
         self.ask_button.configure(state="normal")
+        self.stop_button.configure(state="disabled")
+        self.assess_button.configure(state="normal")
+        self.stage_text.set("Ready for your next question.")
+
+    def clear_wait_facts(self):
+        self._facts_provider=None
+        self._facts_active=False
 
     # ── Submit ────────────────────────────────────────────────────────
 
@@ -487,6 +573,7 @@ class AssistantPanel(ttk.Frame):
             self.write("You", f"\u201c{preview[:200]}{suffix}\u201d\n{question}")
         else:
             self.write("You", question)
+        self.request_workflow=self._workflow_override or "auto"
         try:
             answer = self.on_question(question, quote)
         except RuntimeError as exc:
@@ -559,8 +646,13 @@ class AssistantPanel(ttk.Frame):
         return "break"
 
     def destroy(self) -> None:
+        self._busy=False
+        self.clear_wait_facts()
         self._hover_button.hide()
-        for job in (self._spinner_job, self._render_job, self._phase_job, self._check_sel_job):
+        for name in ('_spinner_job','_render_job','_phase_job','_check_sel_job'):
+            job=getattr(self,name,None)
             if job:
-                self.after_cancel(job)
+                try:self.after_cancel(job)
+                except tk.TclError:pass
+                setattr(self,name,None)
         super().destroy()

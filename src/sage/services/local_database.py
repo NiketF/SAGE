@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import mimetypes
+from functools import lru_cache
 import ntpath
 import os
 import sqlite3
@@ -17,6 +19,50 @@ _APPROVED_TEXT_EXTENSIONS = {
     ".txt", ".md", ".py", ".js", ".ts", ".json", ".yaml", ".yml", ".toml", ".xml", ".html", ".csv", ".log"
 }
 _SENSITIVE_SEGMENTS = {"appdata", "credentials", "secrets", "private", "token", "tokens", "password", "passwords", ".ssh", ".aws", ".azure"}
+
+
+@lru_cache(maxsize=64)
+def mime_extensions(media_type):
+    """Resolve registered types, with family fallbacks for common unregistered formats."""
+    if not mimetypes.inited: mimetypes.init()
+    family, subtype = media_type.casefold().split('/', 1)
+    suffixes={ext.casefold() for mapping in (mimetypes.types_map, mimetypes.common_types)
+                         for ext, value in mapping.items()
+                         if value.casefold().split('/')[0] == family and
+                         (subtype == '*' or value.casefold() == media_type.casefold())}
+    if subtype=='*':
+        # Format data only: Windows MIME registrations vary between machines.
+        suffixes.update({'image':'.heic .heif .cr2 .cr3 .nef .nrw .arw .sr2 .srf .dng .orf .raf .rw2 .pef .x3f .raw .avif',
+                         'audio':'.amr .awb .ape .caf .alac .m4a .flac .opus .ogg',
+                         'video':'.mts .m2ts .vob .flv .mkv .mov .mp4 .webm'}.get(family,'').split())
+    return tuple(sorted(suffixes))
+
+
+# Format taxonomy, not a language/intent router. Explicit extensions remain open-ended.
+FILE_CATEGORIES = {
+    'word_documents': '.doc .docx .docm .dot .dotx .dotm',
+    'powerpoint': '.ppt .pptx .pptm .pps .ppsx .ppsm .pot .potx .potm',
+    'presentations': '.ppt .pptx .pptm .pps .ppsx .ppsm .pot .potx .potm .odp .otp .key',
+    'spreadsheets': '.xls .xlsx .xlsm .xlsb .xlt .xltx .xltm .ods .ots .csv .tsv .numbers',
+    'text': '.txt .rtf .md .markdown .rst .tex .log',
+    'ebooks': '.epub .mobi .azw .azw3 .fb2 .djvu',
+    'archives': '.zip .7z .rar .tar .gz .bz2 .xz .tgz .zst .cab .iso',
+    'code': '.py .pyw .js .jsx .ts .tsx .java .c .h .cpp .hpp .cs .go .rs .rb .php .swift .kt .sh .ps1 .sql .ipynb',
+    'fonts': '.ttf .otf .woff .woff2 .ttc',
+    'databases': '.db .sqlite .sqlite3 .mdb .accdb .dbf',
+    'executables': '.exe .msi .msix .appx .bat .cmd .com',
+    'extensionless': '',
+}
+FILE_CATEGORIES['documents'] = ' '.join([
+    '.doc .docx .docm .dot .dotx .dotm .odt .ott .pdf .xps .oxps .pages .wpd .html .htm .mht .mhtml .pub .one',
+    *(FILE_CATEGORIES[key] for key in ('presentations','spreadsheets','text','ebooks'))])
+for _category, _family in (('images','image/*'), ('videos','video/*'), ('audio','audio/*')):
+    FILE_CATEGORIES[_category] = _family
+
+
+def category_extensions(category):
+    value = FILE_CATEGORIES[category]
+    return mime_extensions(value) if '/' in value else tuple(value.split()) if value else ('',)
 
 
 class DriveIndex:
@@ -78,8 +124,13 @@ class DriveIndex:
                     content_indexed INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_files_parent ON files(parent_path);
+                CREATE INDEX IF NOT EXISTS idx_files_parent_fold ON files(casefold(parent_path));
                 CREATE INDEX IF NOT EXISTS idx_files_name ON files(name);
+                CREATE INDEX IF NOT EXISTS idx_files_name_fold ON files(casefold(name));
                 CREATE INDEX IF NOT EXISTS idx_files_drive ON files(scan_drive);
+                CREATE INDEX IF NOT EXISTS idx_files_path_fold ON files(casefold(path));
+                CREATE INDEX IF NOT EXISTS idx_files_type_size
+                    ON files(scan_drive,is_directory,extension,allocated_bytes DESC,casefold(path),path);
 
                 CREATE TABLE IF NOT EXISTS content_chunks (
                     path TEXT NOT NULL,
@@ -183,8 +234,8 @@ class DriveIndex:
                         record.name,
                         extension,
                         1 if record.is_directory else 0,
-                        result.directory_sizes.get(record.frn, (None,None))[0] if record.is_directory else (record.logical_size if record.size_ready else None),
-                        result.directory_sizes.get(record.frn, (None,None))[1] if record.is_directory else (record.allocated_size if record.size_ready else None),
+                        result.directory_sizes.get(record.frn, (0,0))[0] if record.is_directory and result.sizes_complete else (record.logical_size if not record.is_directory and record.size_ready and not record.size_error else None),
+                        result.directory_sizes.get(record.frn, (0,0))[1] if record.is_directory and result.sizes_complete else (record.allocated_size if not record.is_directory and record.size_ready and not record.size_error else None),
                         int(record.modified or 0),
                         result.volume.drive.upper(),
                         now,
@@ -223,13 +274,25 @@ class DriveIndex:
                     self._replace_content(conn,path,excerpt['text'])
                     conn.execute('UPDATE files SET content_indexed=1 WHERE path=?',(path,))
 
+    def exact_names(self, name, drive, *, folders_only=False, limit=None):
+        self.ensure_schema()
+        query = 'SELECT path,name,is_directory FROM files WHERE casefold(name)=? AND scan_drive=?'
+        params = [name.casefold(), drive.upper()]
+        if folders_only:
+            query += ' AND is_directory=1'
+        if limit is not None:
+            query += ' LIMIT ?'
+            params.append(limit)
+        with self._connect() as conn:
+            return [dict(row) for row in conn.execute(query, params)]
+
     def search_names(self, query: str, *, scope: str | None = None, limit: int = 10) -> list[dict]:
         self.ensure_schema()
         term = query.strip()
         if not term:
             return []
-        where = "(name LIKE ? OR path LIKE ?)"
-        params: list[object] = [f"%{term}%", f"%{term}%"]
+        where = "(instr(casefold(name), ?) > 0 OR instr(casefold(path), ?) > 0)"
+        params: list[object] = [term.casefold(), term.casefold()]
         if scope:
             where += " AND instr(casefold(path), ?) = 1"
             params.append(ntpath.normpath(scope).rstrip("\\").casefold() + "\\")
@@ -322,7 +385,7 @@ class DriveIndex:
                 """
                 SELECT path, name, is_directory, logical_bytes, allocated_bytes, modified_time
                 FROM files
-                WHERE parent_path = ?
+                WHERE casefold(parent_path) = casefold(?)
                 ORDER BY is_directory DESC, allocated_bytes DESC, name ASC
                 LIMIT ?
                 """,
@@ -333,7 +396,7 @@ class DriveIndex:
     def summarize_folder(self, path: str) -> dict:
         self.ensure_schema()
         normalized = ntpath.normpath(path).rstrip("\\")
-        prefix = normalized + "\\%"
+        prefix = normalized.casefold() + "\\"
         with self._connect() as conn:
             direct = conn.execute(
                 """
@@ -341,7 +404,7 @@ class DriveIndex:
                     SUM(CASE WHEN is_directory = 1 THEN 1 ELSE 0 END) AS direct_folders,
                     SUM(CASE WHEN is_directory = 0 THEN 1 ELSE 0 END) AS direct_files
                 FROM files
-                WHERE parent_path = ?
+                WHERE casefold(parent_path) = casefold(?)
                 """,
                 (normalized,),
             ).fetchone()
@@ -351,7 +414,7 @@ class DriveIndex:
                     COUNT(*) AS total_items,
                     SUM(CASE WHEN is_directory = 0 THEN allocated_bytes ELSE 0 END) AS total_allocated
                 FROM files
-                WHERE path = ? OR path LIKE ?
+                WHERE casefold(path) = casefold(?) OR instr(casefold(path), ?) = 1
                 """,
                 (normalized, prefix),
             ).fetchone()
@@ -410,33 +473,81 @@ class DriveIndex:
             "read_only": True,
         }
 
-    def search_metadata(self, *, scope: str, query: str = '', kind: str = 'any', extension: str = '',
-                        minimum_bytes: int = 0, modified_before: int = 0, modified_after: int = 0,
-                        sort: str = 'largest', limit: int = 8, offset: int = 0) -> list[dict]:
-        self.ensure_schema()
-        # instr avoids LIKE wildcard names and enforces folder boundaries.
-        prefix = ntpath.normpath(scope).rstrip('\\').casefold() + '\\'
-        where, args = ['instr(casefold(path),?)=1'], [prefix]
+    @staticmethod
+    def metadata_conditions(*,scope,query='',kind='any',extension='',minimum_bytes=None,maximum_bytes=None,
+                            modified_before=0,modified_after=0,media_type='',extensions=None,sort='largest',excluded_paths=()):
+        normalized = ntpath.normpath(scope).casefold()
+        prefix = normalized.rstrip('\\') + '\\'
+        drive = ntpath.splitdrive(normalized)[0]
+        is_volume = len(drive) == 2 and drive[1] == ':'
+        where, args = [], []
+        if is_volume:
+            where.append('scan_drive=?')
+            args.append(drive.upper())
+        if not is_volume or prefix != drive + '\\':
+            # The next character after the final backslash in binary order
+            # is ']'. This interval includes only descendants, not siblings.
+            where.extend(('casefold(path)>=?', 'casefold(path)<?'))
+            args.extend((prefix, prefix[:-1] + ']'))
+        where.append('casefold(path)<>?')
+        args.append(normalized)
         for clause, value in [('instr(casefold(name),?)>0',query.casefold()),
                               ('extension=?',extension.casefold())]:
             if value:
                 where.append(clause); args.append(value)
+        if extensions is not None:
+            where.append('is_directory=0 AND extension IN (' + ','.join('?' for _ in extensions) + ')')
+            args.extend(ext.casefold() for ext in extensions)
+        if media_type:
+            types = mime_extensions(media_type)
+            where.append('is_directory=0 AND extension IN (' + ','.join('?' for _ in types) + ')')
+            args.extend(types)
+        if maximum_bytes is not None:
+            where.append('allocated_bytes<=?'); args.append(maximum_bytes)
         if kind in {'file','folder'}:
             where.append('is_directory=?'); args.append(int(kind=='folder'))
-        if minimum_bytes:
+        if minimum_bytes is not None:
             where.append('allocated_bytes>=?'); args.append(minimum_bytes)
         if modified_before:
             where.append('modified_time>0 AND modified_time<?'); args.append(modified_before)
         if modified_after:
             where.append('modified_time>=?'); args.append(modified_after)
-        order = {'largest':'allocated_bytes DESC','recent':'modified_time DESC','oldest':'modified_time ASC','name':'casefold(name) ASC'}[sort]
+        if sort == 'smallest':
+            where.append('allocated_bytes IS NOT NULL')
         if sort in {'recent','oldest'}:
             where.append('modified_time>0')
-        args.extend((limit,offset))
+        for excluded in excluded_paths:
+            where.append('casefold(path)<>? AND instr(casefold(path),?)<>1')
+            value=ntpath.normpath(excluded).casefold()
+            args.extend((value,value.rstrip('\\')+'\\'))
+        return where,args
+
+    def search_metadata(self, *, scope: str, query: str = '', kind: str = 'any', extension: str = '',
+                        minimum_bytes: int | None = None, modified_before: int = 0, modified_after: int = 0,
+                        media_type: str = '', extensions: list | None = None, maximum_bytes: int | None = None,
+                        sort: str = 'largest', limit: int = 8, offset: int = 0,
+                        include_count: bool = False, excluded_paths: tuple = (), totals=None) -> list[dict]:
+        self.ensure_schema()
+        where,args=self.metadata_conditions(scope=scope,query=query,kind=kind,extension=extension,
+            minimum_bytes=minimum_bytes,maximum_bytes=maximum_bytes,modified_before=modified_before,
+            modified_after=modified_after,media_type=media_type,extensions=extensions,sort=sort,excluded_paths=excluded_paths)
+        order = {'largest':'allocated_bytes DESC','smallest':'allocated_bytes ASC','recent':'modified_time DESC','oldest':'modified_time ASC','name':'casefold(name) ASC'}[sort]
+        predicate = ' AND '.join(where)
         with self._connect() as conn:
-            return [dict(row) for row in conn.execute(
+            # Page and counts represent the same committed index revision.
+            conn.execute('BEGIN')
+            rows = [dict(row) for row in conn.execute(
                 'SELECT path,name,is_directory,logical_bytes,allocated_bytes,modified_time FROM files WHERE '
-                + ' AND '.join(where) + ' ORDER BY ' + order + ',casefold(path),path LIMIT ? OFFSET ?', args)]
+                + predicate + ' ORDER BY ' + order + ',casefold(path),path LIMIT ? OFFSET ?',
+                [*args, limit, offset])]
+            if include_count and rows:
+                if totals is None:
+                    totals = conn.execute(
+                        'SELECT COUNT(*),COUNT(*)-COUNT(allocated_bytes) FROM files WHERE ' + predicate,
+                        args).fetchone()
+                for row in rows:
+                    row['total_matches'], row['unknown_sizes'] = totals
+            return rows
 
     def possible_duplicates(self, scope: str, limit: int = 5) -> dict:
         self.ensure_schema()

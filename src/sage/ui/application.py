@@ -25,7 +25,7 @@ from ..services.evidence import EvidenceAssistant, format_bytes
 from ..services.local_ai import OllamaClient
 from ..services.conversation import DriveAssistant as ConversationAssistant
 from ..services.scanner import analyze_sizes, scan_ntfs
-from ..services.scan_timing import write_scan_timings
+from ..services.scan_timing import write_ai_timings, write_scan_timings
 from .assistant_panel import AssistantPanel
 from .styles import ACCENT, SURFACE, TEXT, TEXT_SECONDARY, configure_styles
 from .tree_panel import TreePanel
@@ -71,6 +71,7 @@ class SageApplication(tk.Tk):
         self._assistant = EvidenceAssistant()
         self._conversation = ConversationAssistant()
         self._assistant_busy = False
+        self._assistant_stopping = False
         self._assistant_request_id = 0
         self._volumes: dict[str, VolumeInfo] = {}
         self._clipboard_paths: list[str] = []
@@ -86,26 +87,60 @@ class SageApplication(tk.Tk):
         self._drive_refresh_active = False
         self._drive_refresh_closed = False
 
+        self._ai_status_job = None
+        self._ai_timings = None
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.after(50, self._drain_events)
         self.after(200, self._bring_to_front)
-        self.after(300, self._warm_ai)
+        self._warm_ai()
         self._load_volumes()
         self._drive_refresh_job = self.after(400, self._refresh_drive_space)
 
     def _warm_ai(self) -> None:
         self.assistant_panel.set_status("Loading local AI…")
 
+        started = time.monotonic()
+        timings = None
+        if os.environ.get("SAGE_AI_TIMINGS") == "1":
+            timings = {"status": "loading", "started_unix_seconds": time.time()}
+            self._ai_timings = {"startup": dict(timings), "replies": []}
+            write_ai_timings(self._ai_timings)
+
         def worker() -> None:
+            client = OllamaClient()
             try:
-                OllamaClient().warm([{'role':'system','content':self._conversation.system_prompt()}])
+                if timings is None:
+                    client.warm()
+                else:
+                    client.warm(timings=timings)
+                    timings["status"] = "complete"
                 status = "Ready for your question."
             except RuntimeError as exc:
+                if timings is not None:
+                    timings.update(status="failed", error_type=type(exc).__name__)
                 status = f"Local AI unavailable: {exc}"
-            self._events.put(("ai_ready", self._generation, status))
+            if timings is None:
+                self._events.put(("ai_status", client.ready(), status))
+                return
+            running = client.running_model()
+            timings.update(model=client.model, online=running is not None,
+                           warmup_seconds=round(time.monotonic()-started, 3))
+            if running is not None:
+                for key in ("size", "size_vram", "context_length"):
+                    if type(running.get(key)) is int:
+                        timings[key] = running[key]
+            self._events.put(("ai_status", running is not None, status, timings, started))
 
         threading.Thread(target=worker, daemon=True, name="sage-ai-warmup").start()
+
+    def _refresh_ai_status(self) -> None:
+        self._ai_status_job = None
+
+        def worker() -> None:
+            self._events.put(("ai_status", OllamaClient().ready(), None))
+
+        threading.Thread(target=worker, daemon=True, name="sage-ai-status").start()
 
     def _bring_to_front(self) -> None:
         """Make the post-UAC window visible instead of leaving it behind the caller."""
@@ -215,7 +250,7 @@ class SageApplication(tk.Tk):
         self._changes_var = tk.StringVar()
         ttk.Label(self._changes_banner, textvariable=self._changes_var, wraplength=650).pack(side="left", fill="x", expand=True)
         ttk.Button(self._changes_banner, text="Refresh analysis", command=self._start_scan).pack(side="right")
-        self.assistant_panel = AssistantPanel(right, self._answer)
+        self.assistant_panel = AssistantPanel(right, self._answer, on_cancel=self._cancel_answer)
         self.assistant_panel.pack(fill="both", expand=True)
 
         self.status_var = tk.StringVar(value="Ready")
@@ -313,6 +348,17 @@ class SageApplication(tk.Tk):
         try:
             while True:
                 event = self._events.get_nowait()
+                if event[0] == "ai_status":
+                    _, ready, startup_status = event[:3]
+                    self.assistant_panel.model_status.set("Local AI: Online" if ready else "Local AI: Offline")
+                    if len(event) > 3:
+                        self._ai_timings["startup"] = event[3]
+                        event[3]["status_handoff_seconds"] = round(time.monotonic()-event[4], 3)
+                        write_ai_timings(self._ai_timings)
+                    if startup_status and not self._assistant_busy:
+                        self.assistant_panel.set_status(startup_status)
+                    self._ai_status_job = self.after(5000, self._refresh_ai_status)
+                    continue
                 if event[0] == "drive_space":
                     self._drive_capacity = event[1]
                     self._drive_refresh_active = False
@@ -325,6 +371,8 @@ class SageApplication(tk.Tk):
                     continue
                 kind = event[0]
                 if kind.startswith("assistant_") and event[2] != self._assistant_request_id:
+                    continue
+                if kind in {"assistant_token", "assistant_status", "assistant_reset"} and self._conversation._reply_cancelled.is_set():
                     continue
                 if kind == "mft_progress":
                     _, _, count, fraction = event
@@ -387,32 +435,45 @@ class SageApplication(tk.Tk):
                             write_scan_timings(pending[1])
                 elif kind == "assistant_answer":
                     self._assistant_busy = False
+                    if getattr(self,'_assistant_stopping',False):
+                        self._assistant_stopping=False
+                        self.assistant_panel.finish_reply("Answer stopped.")
+                        self.assistant_panel.set_reply_context(None,[])
+                        continue
                     self.assistant_panel.finish_reply(event[3])
+                    self.assistant_panel.set_reply_context(self._conversation.active_target,self._conversation.reply_actions)
+                    if len(event) > 7 and event[7] is not None:
+                        report, started = event[7]
+                        elapsed = round(time.monotonic()-started, 3)
+                        report.setdefault("first_ui_text_seconds", elapsed)
+                        report["ui_complete_seconds"] = elapsed
+                        replies = self._ai_timings["replies"]
+                        replies.append(report)
+                        del replies[:-8]
+                        write_ai_timings(self._ai_timings)
                     if len(event) > 4 and event[4]:
                         suggestions = [s for s in event[4] if not self.tree_panel.changes.affected(s.path)]
                         self.assistant_panel.add_cleanup_actions(suggestions, self._delete_suggestion)
                         self._conversation.remember_suggestions(event[4])
                     if len(event) > 5 and event[5]:
                         self.assistant_panel.add_open_buttons(event[5], self._open_settings)
-                    if len(event) > 6 and event[6]:
-                        new_target = event[6]
-                        if self.assistant_panel.get_selected_item() != new_target:
-                            self.assistant_panel.set_selected_item(new_target)
                 elif kind == "assistant_token":
                     self.assistant_panel.append_reply(event[3])
+                    if len(event) > 4 and event[4] is not None and event[3].strip():
+                        event[4].setdefault("first_ui_text_seconds", round(time.monotonic()-event[5], 3))
                 elif kind == "assistant_reset":
                     self.assistant_panel.reset_reply()
                 elif kind == "assistant_status":
                     self.assistant_panel.set_status(event[3])
-                elif kind == "ai_ready":
-                    if not self._assistant_busy:
-                        self.assistant_panel.set_status(event[2])
+                elif kind == "semantic_progress":
+                    state=event[2]
+                    self.assistant_panel.semantic_text.set(state['message'])
                 elif kind == "index_progress":
                     if not self._assistant_busy:
                         if event[2]>=event[3]:
-                            if not OllamaClient.loading.is_set():self.assistant_panel.set_status('Local search is ready for your question.')
+                            if not OllamaClient.loading.is_set():self.assistant_panel.set_status('File search is ready.')
                         else:
-                            self.assistant_panel.set_status(f"Preparing local search: {event[2]:,}/{event[3]:,} items")
+                            self.assistant_panel.set_status(f"File search available · saving index: {event[2]:,}/{event[3]:,} items")
                 elif kind == "error":
                     self._job_failed(event[2], event[3])
                 elif kind == "native_menu_done":
@@ -439,6 +500,7 @@ class SageApplication(tk.Tk):
             self._assistant_request_id += 1
             self.assistant_panel.finish_reply("The new drive tree is ready. Please ask your question again.")
             self._assistant_busy = False
+        self._assistant_stopping = False
         self._conversation = ConversationAssistant(result)
         tree_started = time.monotonic()
         self.tree_panel.show_result(result)
@@ -480,10 +542,13 @@ class SageApplication(tk.Tk):
             return
         generation = self._generation
         self._conversation.start_indexing(on_progress=lambda current,total:
-            self._events.put(("index_progress",generation,current,total)))
+            self._events.put(("index_progress",generation,current,total)),
+            on_semantic_progress=lambda state:self._events.put(("semantic_progress",generation,state)))
         self.tree_panel.refresh_loaded_rows()
         self.progress_bar.configure(mode="determinate", value=100)
         self.progress_phase.set("Drive scan complete")
+        self.assistant_panel.set_status("File search available from the completed scan.")
+        self.assistant_panel.semantic_text.set("Similarity search is preparing in the background…")
         self.progress_detail.set("100%")
         self._update_drive_info()
         self.assistant_panel.write("SAGE", self._assistant.size_summary())
@@ -542,6 +607,39 @@ class SageApplication(tk.Tk):
         self.assistant_panel.write("SAGE", f"{phase} failed:\n{exc}")
         messagebox.showerror(APP_NAME, f"{phase} failed.\n\n{exc}")
 
+    def _waiting_scan_facts(self):
+        """Presentation only: O(1) retained totals, no model/index/drive work."""
+        result=self._result
+        if result is None:return ()
+        drive=result.volume.drive
+        changes=getattr(getattr(self,'tree_panel',None),'changes',None)
+        if changes and changes.stale:
+            return (f'{drive}: files changed after this scan. Refresh for current totals.',)
+        facts=[]
+        counts=result.stats.get(result.root_frn)
+        if counts:
+            _,files,folders=counts
+            facts.extend((f'Scan fact · {drive}: {files:,} files recorded in the retained scan.',
+                          f'Scan fact · {drive}: {folders:,} folders recorded in the retained scan.'))
+        sizes=result.directory_sizes.get(result.root_frn)
+        if result.sizes_complete and sizes is not None and all(type(value) is int and value>=0 for value in sizes):
+            logical,allocated=sizes
+            qualifier=' (known sizes only)' if result.size_errors else ''
+            facts.extend((f'Scan fact · {drive}: measured logical data is {format_bytes(logical)}{qualifier}.',
+                          f'Scan fact · {drive}: measured disk allocation is {format_bytes(allocated)}{qualifier}; this is not live drive usage.'))
+        else:
+            facts.append(f'Scan fact · {drive}: '+('size totals are unavailable in this retained scan.' if result.sizes_complete else 'file size measurements are not yet complete in this retained scan.'))
+        if result.size_errors:
+            facts.append(f'Scan fact · {drive}: {result.size_errors:,} file sizes could not be measured.')
+        return tuple(facts)
+
+    def _cancel_answer(self):
+        if not self._assistant_busy:return
+        self._assistant_stopping=True
+        self.assistant_panel.stop_button.configure(state="disabled")
+        self.assistant_panel.set_status("Stopping the answer…")
+        self._conversation.cancel_reply()
+
     def _answer(self, question: str, quoted: str = "") -> str | None:
         conversation = self._conversation
         if self._file_operation_running:
@@ -552,28 +650,50 @@ class SageApplication(tk.Tk):
         self._assistant_request_id += 1
         request_id = self._assistant_request_id
         generation = self._generation
+        workflow=self.assistant_panel.request_workflow
         active_item = self.assistant_panel.get_selected_item()
         selected_paths = (active_item,) if active_item else ()
-        self.assistant_panel.begin_reply()
+        self.assistant_panel.begin_reply(facts_provider=self._waiting_scan_facts)
+        started = time.monotonic()
+        report = None
+        if self._ai_timings is not None:
+            report = {"request_id": request_id, "submitted_unix_seconds": time.time(),
+                      "has_scan": conversation.result is not None}
+
+        def emit_token(token):
+            self._events.put(("assistant_token", generation, request_id, token, report, started))
 
         def worker() -> None:
             suggestions: list[CleanupSuggestion] = []
             links: list[dict] = []
-            new_focus: str | None = None
             try:
-                answer = conversation.answer(
-                    question, selected_paths, quoted=quoted,
-                    on_token=lambda token: self._events.put(("assistant_token", generation, request_id, token)),
+                answer = conversation.ask(
+                    question, selected_paths, quoted=quoted, workflow=workflow,
+                    on_token=emit_token,
                     on_status=lambda status: self._events.put(("assistant_status", generation, request_id, status)),
                     on_reset=lambda: self._events.put(("assistant_reset", generation, request_id)),
                 )
                 suggestions = list(conversation.last_suggestions)
                 links = list(conversation.last_links)
-                if conversation.focus:
-                    new_focus = conversation.focus[0]
             except Exception as exc:
                 answer = f"Could not answer from the current scan: {exc}"
-            self._events.put(("assistant_answer", generation, request_id, answer, suggestions, links, new_focus))
+                if report is not None:
+                    report.update(status="exception", error_type=type(exc).__name__)
+            if report is not None and "status" not in report:
+                metrics = conversation.last_timings
+                report["status"] = metrics.get("status", "unknown")
+                for key in ("model_calls", "tool_calls", "total_seconds", "startup_wait_seconds",
+                            "interpretation_seconds", "routing_seconds", "routing_calls", "evidence_setup_seconds", "lookup_seconds",
+                            "subject_lookup_seconds", "first_token_seconds", "first_display_seconds"):
+                    if type(metrics.get(key)) in (int, float):
+                        report[key] = round(metrics[key], 3)
+                report["model_calls_detail"] = [
+                    {key.replace("_duration", "_seconds"): round(call[key]/1e9, 3) for key in
+                     ("load_duration", "prompt_eval_duration", "eval_duration") if type(call.get(key)) is int}
+                    for call in metrics.get("model_metrics", [])
+                ]
+            timing_event = (report, started) if report is not None else None
+            self._events.put(("assistant_answer", generation, request_id, answer, suggestions, links, None, timing_event))
 
         threading.Thread(target=worker, daemon=True, name="sage-local-ai").start()
         return None
@@ -980,10 +1100,10 @@ class SageApplication(tk.Tk):
         self.status_var.set("Scan changed — refresh for current totals.")
         # Invalidate an in-flight answer built before this operation.
         if self._assistant_busy:
-            self._assistant_request_id += 1
-            self._conversation.cancel()
-            self._assistant_busy = False
-            self.assistant_panel.finish_reply("Files changed during this answer. Please ask again with the updated change status.")
+            self._conversation.cancel_reply()
+            self.assistant_panel.clear_wait_facts()
+            self.assistant_panel.reset_reply()
+            self.assistant_panel.set_status("Stopping the answer after file changes…")
 
     def _on_sort_changed(self, _event: object = None) -> None:
         self.tree_panel.apply_sort(SORT_MODES.get(self._sort_var.get(), "name_asc"))
@@ -1086,4 +1206,6 @@ class SageApplication(tk.Tk):
         self._conversation.cancel()
         if self._drive_refresh_job is not None:
             self.after_cancel(self._drive_refresh_job)
+        if self._ai_status_job is not None:
+            self.after_cancel(self._ai_status_job)
         self.destroy()

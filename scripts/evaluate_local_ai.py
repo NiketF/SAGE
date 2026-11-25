@@ -7,7 +7,7 @@ import time
 from sage.config import FILE_ATTRIBUTE_DIRECTORY
 from sage.models import FileRecord, VolumeInfo
 from sage.services.hierarchy import build_scan_result, calculate_directory_sizes
-from sage.services.local_ai import ConversationAssistant
+from sage.services.conversation import DriveAssistant as ConversationAssistant
 
 
 def fixture():
@@ -42,7 +42,7 @@ def main() -> None:
     print("SAGE local AI smoke evaluation — synthetic data; no real files are changed.\n")
     for question, selected_paths in cases:
         started = time.monotonic()
-        answer = assistant.answer(question, selected_paths)
+        answer = assistant.ask(question, selected_paths)
         print(f"Q: {question}\nA: {answer}\nTime: {time.monotonic() - started:.1f}s\nTiming details: {assistant.last_timings}\n")
     print("Review each answer for correct paths and sizes. Protected folders must never be recommended for direct deletion.")
 
