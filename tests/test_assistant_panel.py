@@ -119,12 +119,14 @@ class AssistantEventTests(unittest.TestCase):
         events.put(("assistant_token", 3, 10, "old text"))
         events.put(("assistant_answer", 3, 10, "old answer"))
         events.put(("assistant_token", 3, 11, "current text"))
-        events.put(("assistant_answer", 3, 11, "current answer"))
+        events.put(("assistant_answer", 3, 11, "current answer", [], [], r"E:\ProgramData", None))
         panel = Mock()
-        app = SimpleNamespace(_events=events, _generation=3, _assistant_request_id=11, _assistant_busy=True, assistant_panel=panel, _conversation=SimpleNamespace(_reply_cancelled=threading.Event()), winfo_exists=lambda: False)
+        app = SimpleNamespace(_events=events, _generation=3, _assistant_request_id=11, _assistant_busy=True, assistant_panel=panel, _conversation=SimpleNamespace(_reply_cancelled=threading.Event(),active_target=None,reply_actions=[]), winfo_exists=lambda: False)
         SageApplication._drain_events(app)
+        panel.set_selected_item.assert_not_called()
         panel.append_reply.assert_called_once_with("current text")
         panel.finish_reply.assert_called_once_with("current answer")
+        panel.set_reply_context.assert_called_once_with(None,[])
         self.assertFalse(app._assistant_busy)
 
 

@@ -126,7 +126,7 @@ class CombinedConversationTests(unittest.TestCase):
         def respond(payload):
             payloads.append(payload)
             question=payload['messages'][-1]['content']
-            if 'Drive evidence:' in question:
+            if any('Drive evidence:' in message['content'] for message in payload['messages']):
                 reply={'intent':'assessment','subject':r'E:\Other\Runner','scope':None,
                        'purpose':'This folder holds a text file.','answer':'Review the file before moving it.'}
             elif 'recordings' in question:
@@ -142,7 +142,8 @@ class CombinedConversationTests(unittest.TestCase):
         self.assertIn(r'E:\Runner',reply)
         self.assertIn(r'E:\Other\Runner',reply)
         self.assertEqual(a.last_timings['model_calls'],1)
-        self.assertEqual(payloads[0]['options']['num_predict'],192)
+        self.assertEqual(payloads[0]['options']['num_predict'],24)
+        self.assertEqual(payloads[0]['format']['enum'],['general','retrieve','semantic','explain','advice','duplicates','drive','mixed'])
         self.assertNotIn('Drive evidence:',payloads[0]['messages'][-1]['content'])
         self.assertIn('Review the file',a.ask('2'))
         self.assertEqual(a.last_context['question_paths'],[r'E:\Other\Runner'])

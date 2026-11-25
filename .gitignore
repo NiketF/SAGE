@@ -8,3 +8,5 @@ build/
 *.zip
 sage-startup.log
 *.pyd
+
+.deps/

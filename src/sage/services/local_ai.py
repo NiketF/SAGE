@@ -24,6 +24,7 @@ from .cleanup import CleanupSuggestion, MIN_SUGGESTION_BYTES, cleanup_report, fi
 from .evidence import EvidenceAssistant, format_bytes
 from .known_folders import describe
 from .local_database import DriveIndex
+from .context_budget import ContextBudget
 from .profile import ItemProfiler
 from .retrieval import ScanEvidence, assess_path
 from .tool_registry import ToolRegistry
@@ -120,6 +121,8 @@ class OllamaClient:
     _start_lock = threading.Lock()
     _server_process = None
     _gpu_layers = {}
+    _context_budgets = {}
+    _context_lock = threading.Lock()
     _warm_lock = threading.Lock()
     _warm_complete = threading.Event()
     _warm_complete.set()
@@ -133,10 +136,21 @@ class OllamaClient:
             self._warm_complete.wait(min(.1,remaining))
         return True
 
-    def _runtime_options(self):
-        # Small prefill batches leave more VRAM for model layers. Use the same
-        # placement/context for warm-up and chat to avoid runner reloads.
-        return {'num_ctx':8192,'num_batch':128,'num_gpu':self._gpu_layers.get(self.model,-1)}
+    def _context_budget(self):
+        key=(OLLAMA_CHAT_URL,self.model)
+        with self._context_lock:
+            if key not in self._context_budgets:self._context_budgets[key]=ContextBudget(*key)
+            return self._context_budgets[key]
+
+    def _preferred_context(self):
+        # A per-process diagnostic override; no OS/Ollama settings are changed.
+        value=os.environ.get('SAGE_CONTEXT_PROFILE','4096')
+        return 4096 if value=='4096' else 8192
+
+    def _runtime_options(self,context_window=None):
+        budget=self._context_budget()
+        context_window=context_window or (self._preferred_context() if budget.tokenizer is not None else 8192)
+        return {'num_ctx':context_window,'num_batch':128,'num_gpu':self._gpu_layers.get(self.model,-1)}
 
     def __init__(self, model: str = MODEL_NAME, transport: Callable | None = None) -> None:
         self.model = model
@@ -289,13 +303,15 @@ class OllamaClient:
 
     def chat(self, messages: list[dict], on_token: Callable[[str], None] | None = None, *, think: bool = False, tools: list | None = None, timeout_seconds: float | None = None, max_tokens: int = 320, response_format=None) -> dict:
         if self._cancelled.is_set(): raise RuntimeError('The scan conversation was cancelled.')
+        output_tokens=min(max_tokens,640)
+        context_window,context_metrics=self._context_budget().select(messages,tools,response_format,output_tokens,self._preferred_context())
         payload = {
             "model": self.model,
             "messages": messages,
             "stream": True,
             "think": think,
             "keep_alive": "30m",
-            "options": {**self._runtime_options(), "temperature": 0, "num_predict": min(max_tokens, 640)},
+            "options": {**self._runtime_options(context_window), "temperature": 0, "num_predict": output_tokens},
         }
         if tools:
             payload["tools"] = tools
@@ -305,6 +321,12 @@ class OllamaClient:
         finally:
             self._active_socket=None
         self.last_metrics = {key: response[key] for key in ("load_duration", "prompt_eval_duration", "eval_duration", "prompt_eval_count", "eval_count", "done_reason") if key in response}
+        self.last_metrics.update(context_metrics)
+        self.last_metrics['context_profile_tokens']=context_window
+        if self.last_metrics.get('prompt_eval_count',0)>context_metrics.get('context_input_bound',float('inf')):
+            self._context_budget().tokenizer=None
+            self._context_budget().reason='Runtime prompt exceeded the verified bound; 4K disabled'
+            raise RuntimeError('The local input-size check failed. The answer was not accepted; your conversation is retained.')
         message = response.get("message")
         if not isinstance(message, dict):
             raise RuntimeError("Local Ollama returned no assistant message.")
@@ -332,6 +354,11 @@ class OllamaClient:
             finally:
                 timings['server_wait_seconds']=round(time.monotonic()-server_started,3)
             opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            if self.transport is None:
+                budget=self._context_budget();budget.prepare()
+                timings['context_guard_ready']=budget.tokenizer is not None
+                timings['context_guard_reason']=budget.reason
+                timings['preferred_context_tokens']=self._runtime_options()['num_ctx']
             resident=self.ready()
             timings['already_resident']=resident
             if resident:

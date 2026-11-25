@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import heapq
+import difflib
 import ntpath
 import os
 import re
@@ -713,6 +714,94 @@ class ScanEvidence:
                 self._name_cache.clear()
             self._name_cache[key] = tuple(matches)
         return [self._entry(self.result.records[frn]) for frn in self._name_cache[key]]
+
+    def nearby_names(self, question: str, scopes=(), *, suggest=False) -> dict:
+        """Bounded literal hints, never a substitute for global name resolution."""
+        frns=list(self.result.children.get(self.result.root_frn,())[:128])
+        for scope in scopes[:2]:
+            if not scope:continue
+            parent=self.inspect(scope)
+            if 'error' not in parent and not parent.get('is_reparse_point'):
+                frns.extend(self.result.children.get(parent['frn'],())[:128])
+        words=re.findall(r'[^\W_]+',question.casefold())
+        phrases={''.join(words[start:start+width]) for width in range(1,min(12,len(words))+1) for start in range(len(words)-width+1)}
+        records=[self.result.records[frn] for frn in dict.fromkeys(frns)]
+        matches=[record for record in records if (key:=''.join(re.findall(r'[^\W_]+',record.name.casefold()))) and not key.isdigit() and key in phrases and self.result.path_for(record.frn) is not None]
+        if matches:return {'items':[self._entry(record) for record in matches[:8]],'exact':True}
+        # ponytail: at most 128 root names plus two 128-name neighbourhoods.
+        # Global exact/normalized lookup remains in resolve_subject; use a name
+        # index during scan indexing if broader typo candidates become necessary.
+        candidates=[]
+        if suggest:
+            for record in records:
+                typed=self.typed_name(record.name,question)
+                if typed and self.result.path_for(record.frn) is not None:
+                    candidates.append({**self._entry(record),'typed_as':typed})
+                    if len(candidates)==8:break
+        return {'items':candidates,'exact':False}
+
+    @staticmethod
+    def name_is_mentioned(name: str, question: str) -> bool:
+        key=''.join(re.findall(r'[^\W_]+',name.casefold()))
+        words=re.findall(r'[^\W_]+',question.casefold())
+        if not key:return False
+        for start in range(len(words)):
+            candidate=''
+            for word in words[start:]:
+                candidate+=word
+                if candidate==key:return True
+                if len(candidate)>=len(key):break
+        return False
+
+    @staticmethod
+    def typed_name(proposed: str, question: str) -> str | None:
+        """Recover a near-spelled literal mention, never verify its identity."""
+        key=''.join(re.findall(r'[^\W_]+',proposed.casefold()))
+        if not 4<=len(key)<=255:return None
+        words=list(re.finditer(r'[^\W_]+',question))
+        matcher=difflib.SequenceMatcher(None,key,'',autojunk=False)
+        best=None;score=.84
+        for start in range(len(words)):
+            candidate=''
+            for end in range(start,min(len(words),start+12)):
+                candidate+=words[end].group().casefold()
+                if len(candidate)>len(key)+2:break
+                if abs(len(candidate)-len(key))>2:continue
+                if candidate==key:return None  # Already a literal/normalized mention.
+                matcher.set_seq2(candidate)
+                if matcher.quick_ratio()<score:continue
+                similarity=matcher.ratio()
+                if similarity>=score:
+                    best=question[words[start].start():words[end].end()];score=similarity
+        return best
+
+    def related_names(self, name: str, scope: str | None = None, *, normalized=False, folders_only=False) -> list[dict]:
+        """Verified metadata candidates; approximate names always require a choice."""
+        key=_name_key(name).replace(' ','')
+        if not key or (not normalized and len(key)<4):return []
+        cache_key=('related',key,ntpath.normcase(scope or ''),normalized,folders_only)
+        if cache_key not in self._name_cache:
+            # ponytail: one metadata pass on a cold name; reuse the bounded cache.
+            # If this becomes a bottleneck, index normalized names during indexing.
+            matches=[]
+            matcher=difflib.SequenceMatcher(None,key,'',autojunk=False)
+            for record in self.result.records.values():
+                if record.frn==self.result.root_frn or (folders_only and not record.is_directory):continue
+                candidate=_name_key(record.name).replace(' ','')
+                if normalized:
+                    accept=candidate==key
+                else:
+                    if abs(len(candidate)-len(key))>2:continue
+                    matcher.set_seq2(candidate)
+                    accept=matcher.real_quick_ratio()>=.84 and matcher.quick_ratio()>=.84 and matcher.ratio()>=.84
+                if not accept:continue
+                path=self.result.path_for(record.frn)
+                if path and (scope is None or self.within(path,scope)):matches.append(record.frn)
+            if len(self._name_cache)>=32:self._name_cache.clear()
+            # Do not cache an unbounded ambiguous result, just as resolve_name.
+            if len(matches)>32:return [self._entry(self.result.records[frn]) for frn in matches]
+            self._name_cache[cache_key]=tuple(matches)
+        return [self._entry(self.result.records[frn]) for frn in self._name_cache[cache_key]]
 
     def folder_summary(self, path: str) -> dict:
         parent = self.inspect(path)
