@@ -201,7 +201,10 @@ def observe():
     if key=='mixed_media':check(len(a.listed)==4 and all(row['path'].lower().endswith(('.jpg','.png','.mp4','.mkv')) for row in a.listed),'Mixed media union failed')
     if key=='delete_document':
         check('Contents of' in reply and all(word not in reply.casefold() for word in ('uninstall','registry','all traces')),'Ordinary document received forced alternative advice')
-        check(a._interpretation_plan.get('response_kind')=='advice' and 'Impact:' in reply and 'Conclusion:' in reply,'Deletion question lost its impact or conclusion')
+        prose=reply.split('\n\n',1)[-1]
+        check(a._interpretation_plan.get('response_kind')=='advice' and bool(prose.strip()),'Deletion question lost its explanation')
+        check(not any(label in prose for label in ('Impact:', 'Conclusion:','Process:','Alternative:')),'Reply still uses fixed advice labels')
+        check(any(word in prose.casefold() for word in ('delet','remov','loss','lose')),'Deletion advice did not explain the proposed change')
     if key=='local_followup':check(a.last_timings.get('context_mode')=='local' and a.focus==[r'C:\Work\letter.docx'] and 'cp' not in reply,'Local explanation follow-up lost its referent')
     if key=='delete_system':check('cleanup' in reply.casefold() or 'servicing' in reply.casefold(),'System-managed item lacks its supported alternative')
     row={k:v for k,v in active.items() if k!='started'}
