@@ -164,7 +164,7 @@ def begin_restart():
     def poll():
         nonlocal launched
         if entered.is_set() and not launched:
-            launched=True;a.start_indexing(on_semantic_progress=lambda state:app._events.put(('semantic_progress',app._generation,state)))
+            launched=True;a.start_indexing(build_similarity=True,on_semantic_progress=lambda state:app._events.put(('semantic_progress',app._generation,state)))
         if launched and a.index_status=='ready':release.set()
         finished=launched and a.semantic.state['state']=='ready' and a._semantic_cancel is a._index_cancel and not (a._semantic_thread and a._semantic_thread.is_alive())
         if not finished and time.monotonic()-started<45:app.after(100,poll);return

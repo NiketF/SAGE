@@ -20,6 +20,7 @@ class ContextBudget:
     def __init__(self, endpoint, model):
         self.endpoint=endpoint.rsplit('/',1)[0];self.model=model
         self.tokenizer=None;self.reason='Not prepared';self.system='';self.lock=threading.Lock()
+        self.model_blocks = None
 
     def prepare(self):
         with self.lock:
@@ -35,6 +36,9 @@ class ContextBudget:
                 request=urllib.request.Request(self.endpoint+'/show',data=json.dumps({'model':self.model,'verbose':True}).encode(),headers={'Content-Type':'application/json'})
                 with opener.open(request,timeout=10) as response:metadata=json.load(response)
                 info=metadata.get('model_info',{})
+                blocks = info.get(str(info.get('general.architecture')) + '.block_count')
+                if type(blocks) is int and blocks > 0:
+                    self.model_blocks = blocks
                 if info.get('tokenizer.ggml.pre')!='qwen35' or metadata.get('template','').strip()!='{{ .Prompt }}':
                     raise ValueError('Chat tokenizer/template profile is not verified')
                 vocab=info.get('tokenizer.ggml.tokens',[])

@@ -146,6 +146,64 @@ class IndexTests(unittest.TestCase):
             self.assertFalse(index.search_names('a.txt'))
 
 
+class FirstScanIndexTests(unittest.TestCase):
+    def test_completed_scan_uses_on_demand_similarity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            index = DriveIndex(str(Path(folder) / "index.sqlite3"))
+            assistant = DriveAssistant(scan({"Games/game-launcher.exe": 25}, drive="C:"), index=index)
+            with patch.object(assistant, "start_semantic_index") as full_build:
+                worker = assistant.start_indexing()
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+                full_build.assert_not_called()
+            self.assertEqual(assistant.index_status, "ready")
+            self.assertEqual(assistant.semantic.state["state"], "on_demand")
+            with patch.object(assistant.semantic, "search", side_effect=AssertionError("Persistent vector query")):
+                with patch.object(assistant.semantic, "rank_preview",
+                                  side_effect=lambda question, candidates, **options: candidates) as rank:
+                    result = assistant.tools.call("semantic_search", {"query": "games", "scope": "C:\\"})
+            rank.assert_called_once()
+            self.assertTrue(result["items"])
+            self.assertNotIn("building", result["coverage"])
+
+    def test_pending_sizes_publish_atomically_and_cancel_preserves_last_index(self):
+        with tempfile.TemporaryDirectory() as folder:
+            index = DriveIndex(str(Path(folder) / "index.sqlite3"))
+            index.update_scan(scan({"Old.pdf": 1}, drive="C:"), index_content=False)
+            fresh = scan({"New.pdf": 2}, drive="C:")
+            target = next(row for row in fresh.records.values() if row.name == "New.pdf")
+            target.size_ready = False
+            fresh.sizes_complete = False
+            callbacks = []
+
+            def wait_for_sizes():
+                self.assertTrue(index.exact_names("Old.pdf", "C:"))
+                self.assertFalse(index.exact_names("New.pdf", "C:"))
+                target.logical_size = target.allocated_size = 75
+                target.size_ready = True
+                calculate_directory_sizes(fresh)
+                callbacks.append("measured")
+
+            def metadata_ready():
+                self.assertFalse(index.exact_names("Old.pdf", "C:"))
+                rows = index.search_metadata(scope="C:\\", extension=".pdf", limit=2)
+                self.assertEqual([row["allocated_bytes"] for row in rows], [75])
+                callbacks.append("published")
+
+            index.update_scan(fresh, index_content=False, wait_for_sizes=wait_for_sizes,
+                              on_metadata_ready=metadata_ready)
+            self.assertEqual(callbacks, ["measured", "published"])
+
+            def abort():
+                raise InterruptedError("Cancelled while waiting for measurement.")
+
+            with self.assertRaises(InterruptedError):
+                index.update_scan(scan({"Cancelled.pdf": 9}, drive="C:"), index_content=False,
+                                  wait_for_sizes=abort, on_metadata_ready=metadata_ready)
+            self.assertTrue(index.exact_names("New.pdf", "C:"))
+            self.assertFalse(index.exact_names("Cancelled.pdf", "C:"))
+
+
 class ToolTests(unittest.TestCase):
     def test_tree_inspection_covers_nested_mixed_contents_without_opening_files(self):
         result=scan({'Work/raw/video.mp4':400,'Work/code/src/start.py':30,

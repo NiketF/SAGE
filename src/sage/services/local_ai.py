@@ -50,8 +50,8 @@ OLLAMA_STARTUP_WAIT_SECONDS = 2 * OLLAMA_MODEL_LOAD_TIMEOUT_SECONDS + 10
 MODEL_TARGET_SECONDS = 15
 
 SYSTEM_INSTRUCTIONS = (
-    "You are SAGE, a precise Windows storage assistant. Use one or two short paragraphs "
-    "for most answers. Use simple direct words and short sentences. "
+    "You are SAGE, a precise Windows storage assistant. Use short paragraphs "
+    "for most answers. Use simple direct words and simple sentences. "
     "profile is the in-depth evidence for the target: say what it is and who owns it "
     "(installed_app, program, known_location, markers), what fills it (contents.largest_file_types), "
     "how stale it is (last_modified, contents.space_by_last_change), where a file came from "
@@ -354,24 +354,34 @@ class OllamaClient:
             finally:
                 timings['server_wait_seconds']=round(time.monotonic()-server_started,3)
             opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            budget = self._context_budget()
             if self.transport is None:
-                budget=self._context_budget();budget.prepare()
-                timings['context_guard_ready']=budget.tokenizer is not None
-                timings['context_guard_reason']=budget.reason
-                timings['preferred_context_tokens']=self._runtime_options()['num_ctx']
-            resident=self.ready()
-            timings['already_resident']=resident
+                budget.prepare()
+                timings['context_guard_ready'] = budget.tokenizer is not None
+                timings['context_guard_reason'] = budget.reason
+                timings['preferred_context_tokens'] = self._runtime_options()['num_ctx']
+            running = self.running_model()
+            resident = self.transport is not None or running is not None
+            timings['already_resident'] = resident
             if resident:
                 # Let Ollama reuse compatible resident GPU placement.
-                self._gpu_layers[self.model]=-1
+                self._gpu_layers[self.model] = -1
+                if not messages and running and running.get('context_length') == self._runtime_options()['num_ctx']:
+                    timings['resident_context_reused'] = True
+                    return
             elif self.model not in self._gpu_layers:
-                try:
-                    request=urllib.request.Request(OLLAMA_CHAT_URL.rsplit('/',1)[0]+'/show',
-                        data=json.dumps({'model':self.model}).encode(),headers={'Content-Type':'application/json'})
-                    with opener.open(request,timeout=2) as response:info=json.load(response).get('model_info',{})
-                    blocks=info.get(str(info.get('general.architecture'))+'.block_count')
-                    if type(blocks) is int and blocks>0:self._gpu_layers[self.model]=blocks+2
-                except (OSError,ValueError,AttributeError):pass
+                blocks = budget.model_blocks
+                if blocks is None:
+                    try:
+                        request = urllib.request.Request(OLLAMA_CHAT_URL.rsplit('/', 1)[0] + '/show',
+                            data=json.dumps({'model': self.model}).encode(), headers={'Content-Type': 'application/json'})
+                        with opener.open(request, timeout=2) as response:
+                            info = json.load(response).get('model_info', {})
+                        blocks = info.get(str(info.get('general.architecture')) + '.block_count')
+                    except (OSError, ValueError, AttributeError):
+                        pass
+                if type(blocks) is int and blocks > 0:
+                    self._gpu_layers[self.model] = blocks + 2
             preferred=self._gpu_layers.get(self.model,-1)
             # ponytail: try full text-model placement once at startup, then let
             # Ollama choose placement if the installed hardware cannot load it.
@@ -583,7 +593,7 @@ class ConversationAssistant:
                 paths.append(value.rstrip(" .!,;"))
                 continue
             words = value.split(" ")
-            clause = r"(?:should|can|could|what|does|do|is|are|uses|holds|contains|takes|safe to|to free|to save|for cleanup|instead|somewhere else)\b"
+            clause = r"(?:should|can|could|what|does|do|is|are|uses|holds|contains|takes|safe to|to free|to save|for cleanup|in|inside|under|within|instead|somewhere else)\b"
             prefix = next((candidate for end in range(len(words) - 1, 0, -1)
                            if (re.match(clause, " ".join(words[end:]), re.I)
                                or (" ".join(words[end:]).strip() == "to" and re.match(r'[A-Za-z]:\\', text[match.end():])))

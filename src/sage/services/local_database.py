@@ -65,6 +65,18 @@ def category_extensions(category):
     return mime_extensions(value) if '/' in value else tuple(value.split()) if value else ('',)
 
 
+FILE_INDEXES = (
+    ('idx_files_parent', 'files(parent_path)'),
+    ('idx_files_parent_fold', 'files(casefold(parent_path))'),
+    ('idx_files_name', 'files(name)'),
+    ('idx_files_name_fold', 'files(casefold(name))'),
+    ('idx_files_drive', 'files(scan_drive)'),
+    ('idx_files_path_fold', 'files(casefold(path))'),
+    ('idx_files_type_size', 'files(scan_drive,is_directory,extension,allocated_bytes DESC,casefold(path),path)'),
+)
+
+
+
 class DriveIndex:
     """Stores scan metadata and optional safe text excerpts for local retrieval."""
 
@@ -123,14 +135,7 @@ class DriveIndex:
                     indexed_at INTEGER NOT NULL,
                     content_indexed INTEGER NOT NULL DEFAULT 0
                 );
-                CREATE INDEX IF NOT EXISTS idx_files_parent ON files(parent_path);
-                CREATE INDEX IF NOT EXISTS idx_files_parent_fold ON files(casefold(parent_path));
-                CREATE INDEX IF NOT EXISTS idx_files_name ON files(name);
-                CREATE INDEX IF NOT EXISTS idx_files_name_fold ON files(casefold(name));
-                CREATE INDEX IF NOT EXISTS idx_files_drive ON files(scan_drive);
-                CREATE INDEX IF NOT EXISTS idx_files_path_fold ON files(casefold(path));
-                CREATE INDEX IF NOT EXISTS idx_files_type_size
-                    ON files(scan_drive,is_directory,extension,allocated_bytes DESC,casefold(path),path);
+
 
                 CREATE TABLE IF NOT EXISTS content_chunks (
                     path TEXT NOT NULL,
@@ -142,6 +147,8 @@ class DriveIndex:
                 CREATE VIRTUAL TABLE IF NOT EXISTS content_fts USING fts5(path, snippet);
                 """
             )
+            for name, expression in FILE_INDEXES:
+                conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {expression}")
             if conn.execute('PRAGMA user_version').fetchone()[0] < 2:
                 # Reuse chunk row IDs so replacing one file does not scan the FTS table.
                 conn.execute('DELETE FROM content_fts')
@@ -193,64 +200,110 @@ class DriveIndex:
             conn.execute("INSERT INTO content_fts(rowid, path, snippet) VALUES(?, ?, ?)", (cursor.lastrowid, path, snippet))
 
     def update_scan(self, result: ScanResult, *, index_content: bool = True, cancelled=None, progress=None,
-                    include_paths: tuple = (), exclude_paths: tuple = (), content_seconds: float = 2) -> None:
-        """Incrementally upsert metadata and index safe local text excerpts."""
+                    include_paths: tuple = (), exclude_paths: tuple = (), content_seconds: float = 2,
+                    wait_for_sizes=None, on_metadata_ready=None) -> None:
+        """Publish one complete metadata revision, then collect approved excerpts."""
         self.ensure_schema()
-        self.include_paths=include_paths
-        self.exclude_paths=exclude_paths
-        now = time.time_ns()
-        evidence = ScanEvidence(result)
+        self.include_paths = include_paths
+        self.exclude_paths = exclude_paths
+        stamp = time.time_ns()
+        drive = result.volume.drive.upper()
+        total = len(result.records)
+        pending = []
+        sizes_complete = result.sizes_complete
+
+        def check_cancelled():
+            if cancelled and cancelled():
+                raise InterruptedError("Index update cancelled.")
+
+        def sizes(record):
+            if record.is_directory:
+                return result.directory_sizes.get(record.frn, (0, 0)) if result.sizes_complete else (None, None)
+            if not record.size_ready or record.size_error:
+                return None, None
+            return record.logical_size, record.allocated_size
+
         with self._connect() as conn:
-            for count, record in enumerate(result.records.values()):
-                if cancelled and cancelled():
-                    raise InterruptedError('Index update cancelled.')
-                path = result.path_for(record.frn)
-                if not path:
-                    continue
-                parent = ntpath.dirname(path.rstrip("\\")) if path.rstrip("\\") != result.volume.drive.rstrip("\\") else None
-                extension = ntpath.splitext(record.name)[1].casefold()
-                previous = conn.execute('SELECT logical_bytes,modified_time FROM files WHERE path=?', (path,)).fetchone()
-                if previous and (not record.modified or previous['logical_bytes'] != record.logical_size or previous['modified_time'] != record.modified):
-                    self._replace_content(conn, path, '')
-                    conn.execute('UPDATE files SET content_indexed=0 WHERE path=?', (path,))
-                conn.execute(
-                    """
-                    INSERT INTO files(path, parent_path, name, extension, is_directory, logical_bytes, allocated_bytes, modified_time, scan_drive, indexed_at, content_indexed)
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT content_indexed FROM files WHERE path = ?), 0))
-                    ON CONFLICT(path) DO UPDATE SET
-                        parent_path=excluded.parent_path,
-                        name=excluded.name,
-                        extension=excluded.extension,
-                        is_directory=excluded.is_directory,
-                        logical_bytes=excluded.logical_bytes,
-                        allocated_bytes=excluded.allocated_bytes,
-                        modified_time=excluded.modified_time,
-                        scan_drive=excluded.scan_drive,
-                        indexed_at=excluded.indexed_at
-                    """,
-                    (
-                        path,
-                        parent,
-                        record.name,
-                        extension,
-                        1 if record.is_directory else 0,
-                        result.directory_sizes.get(record.frn, (0,0))[0] if record.is_directory and result.sizes_complete else (record.logical_size if not record.is_directory and record.size_ready and not record.size_error else None),
-                        result.directory_sizes.get(record.frn, (0,0))[1] if record.is_directory and result.sizes_complete else (record.allocated_size if not record.is_directory and record.size_ready and not record.size_error else None),
-                        int(record.modified or 0),
-                        result.volume.drive.upper(),
-                        now,
-                        path,
-                    ),
-                )
-                if progress and count % 1000 == 0:
-                    progress(count, len(result.records))
-            stale = conn.execute('SELECT path FROM files WHERE scan_drive=? AND indexed_at<>?', (result.volume.drive.upper(),now)).fetchall()
-            for row in stale:
-                if cancelled and cancelled():raise InterruptedError('Index update cancelled.')
-                self._replace_content(conn,row['path'],'')
-            conn.execute('DELETE FROM files WHERE scan_drive=? AND indexed_at<>?', (result.volume.drive.upper(),now))
+            check_cancelled()
+            # Bound this writer's cache. Other SAGE queries keep the default.
+            conn.execute("PRAGMA cache_size=-65536")
+            conn.execute("BEGIN IMMEDIATE")
+            fresh_database = conn.execute("SELECT 1 FROM files LIMIT 1").fetchone() is None
+            if fresh_database:
+                # A fresh database can build secondary indexes once over the
+                # inserted rows. The primary path constraint stays in place.
+                for name, _ in FILE_INDEXES:
+                    conn.execute(f"DROP INDEX {name}")
+            # Normally very few files have approved text. Read it once so the
+            # metadata pass does not need a separate SELECT for every record.
+            previous = {row[0]: (row[1], row[2]) for row in conn.execute(
+                "SELECT path,logical_bytes,modified_time FROM files WHERE scan_drive=? AND content_indexed=1",
+                (drive,),
+            )}
+            statement = """
+                INSERT INTO files(path,parent_path,name,extension,is_directory,logical_bytes,
+                                  allocated_bytes,modified_time,scan_drive,indexed_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(path) DO UPDATE SET
+                    parent_path=excluded.parent_path,name=excluded.name,extension=excluded.extension,
+                    is_directory=excluded.is_directory,logical_bytes=excluded.logical_bytes,
+                    allocated_bytes=excluded.allocated_bytes,modified_time=excluded.modified_time,
+                    scan_drive=excluded.scan_drive,indexed_at=excluded.indexed_at
+            """
+
+            def invalidate_excerpt(path, record):
+                old = previous.get(path)
+                if old is not None and (not record.modified or old != (record.logical_size, record.modified)):
+                    self._replace_content(conn, path, "")
+                    conn.execute("UPDATE files SET content_indexed=0 WHERE path=?", (path,))
+
+            batch = []
+            for count, (record, path, parent) in enumerate(result.iter_paths(), 1):
+                check_cancelled()
+                pending_size = wait_for_sizes and not sizes_complete and (record.is_directory or not record.size_ready)
+                logical, allocated = (None, None) if pending_size else sizes(record)
+                if pending_size:
+                    pending.append((record, path))
+                else:
+                    invalidate_excerpt(path, record)
+                batch.append((path, parent, record.name, ntpath.splitext(record.name)[1].casefold(),
+                              int(record.is_directory), logical, allocated, int(record.modified or 0), drive, stamp))
+                if len(batch) >= 2048:
+                    conn.executemany(statement, batch)
+                    batch.clear()
+                    if progress and count < total:
+                        progress(count, total)
+            if batch:
+                conn.executemany(statement, batch)
+            if wait_for_sizes:
+                wait_for_sizes()
+            if pending:
+                def final_sizes():
+                    for record, path in pending:
+                        check_cancelled()
+                        invalidate_excerpt(path, record)
+                        yield *sizes(record), path
+                conn.executemany("UPDATE files SET logical_bytes=?,allocated_bytes=? WHERE path=?", final_sizes())
+            # Stale rows with no excerpts can be deleted in one SQL statement.
+            if fresh_database:
+                for name, expression in FILE_INDEXES:
+                    check_cancelled()
+                    conn.execute(f"CREATE INDEX {name} ON {expression}")
+            else:
+                for (path,) in conn.execute(
+                    "SELECT files.path FROM files WHERE scan_drive=? AND indexed_at<>? AND "
+                    "EXISTS (SELECT 1 FROM content_chunks WHERE content_chunks.path=files.path)",
+                    (drive, stamp),
+                ).fetchall():
+                    check_cancelled()
+                    self._replace_content(conn, path, "")
+                conn.execute("DELETE FROM files WHERE scan_drive=? AND indexed_at<>?", (drive, stamp))
+            check_cancelled()
+        if on_metadata_ready:
+            on_metadata_ready()
         if not index_content:
             return
+        evidence = ScanEvidence(result)
         deadline = time.monotonic() + content_seconds
         # ponytail: bounded local text excerpts, not a whole-drive content audit.
         # Further content work is requested explicitly through search_content.
@@ -266,11 +319,18 @@ class DriveIndex:
                     continue
                 if any(evidence.within(path,p) for p in exclude_paths):
                     continue
-                row = conn.execute('SELECT content_indexed FROM files WHERE path=?',(path,)).fetchone()
-                if row and row[0]:
+                row = conn.execute('SELECT content_indexed,indexed_at FROM files WHERE path=?',(path,)).fetchone()
+                if row is None or row[1] != stamp or row[0]:
                     continue
                 excerpt = evidence._read_excerpt(record,limit=self.max_content_bytes)
                 if excerpt.get('status') == 'text':
+                    if cancelled and cancelled():
+                        break
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                    revision = conn.execute("SELECT indexed_at FROM files WHERE path=?", (path,)).fetchone()
+                    if revision is None or revision[0] != stamp:
+                        break
                     self._replace_content(conn,path,excerpt['text'])
                     conn.execute('UPDATE files SET content_indexed=1 WHERE path=?',(path,))
 

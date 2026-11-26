@@ -71,6 +71,11 @@ def main() -> int:
             raise RuntimeError("Administrator access is required to read NTFS MFT data.")
 
         _log("elevated process importing UI")
+        if "--qt" in sys.argv[1:]:
+            from .ui.qt_application import run
+
+            return run()
+
         from .ui.application import SageApplication
 
         app = SageApplication()

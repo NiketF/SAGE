@@ -127,7 +127,7 @@ class SemanticIndex:
         self._query_cancel=threading.Event()
         self._schema=False;self._profile=None
         self._query_vectors={}
-        self.state={'state':'not_started','indexed':0,'total':0,'message':'Semantic search: scan a drive to build its index.'}
+        self.state={'state':'not_started','indexed':0,'total':0,'message':'Scan a drive to search by meaning.'}
 
     @contextmanager
     def connect(self):
@@ -204,10 +204,13 @@ class SemanticIndex:
                             'embedded':0,'reused':0}
         self.state={'state':'building','indexed':0,'total':total,'message':'Preparing semantic vectors…'}
         # File-format metadata, not phrase-to-intent or folder-specific answers.
-        formats={key:set(category_extensions(key)) for key in FILE_CATEGORIES}
+        formats={}
+        for key in FILE_CATEGORIES:
+            for suffix in dict.fromkeys(category_extensions(key)):
+                formats.setdefault(suffix, []).append(key.replace('_', ' '))
         def describe(record,path,snippets_by_path):
             extension=ntpath.splitext(record.name)[1].casefold()
-            families=[key.replace('_',' ') for key,values in formats.items() if extension in values]
+            families=formats.get(extension, ())
             parts=[f"Name: {record.name}",f"Path and hierarchy: {path[:2000]}",
                    'Kind: '+('folder' if record.is_directory else 'file'),
                    f"Format inferred from suffix: {extension or 'none'}; {', '.join(families)}; {mimetypes.guess_type(path)[0] or 'unknown'}"]
@@ -283,11 +286,9 @@ class SemanticIndex:
             if now-last_progress>=.25:
                 progress(dict(self.state))
                 last_progress=now
-        for record in result.records.values():
+        for record,path,parent in result.iter_paths():
             if cancelled():raise InterruptedError('Semantic indexing cancelled.')
-            if record.frn==result.root_frn:continue
-            path=result.path_for(record.frn)
-            if not path:continue
+            if parent is None:continue
             batch.append((record,path))
             # Amortize embedding requests and write transactions. Yield to
             # foreground chat before starting each bounded batch.
@@ -323,6 +324,27 @@ class SemanticIndex:
                             'WHERE casefold(name)=? AND ' + predicate + ' LIMIT 16', [name.casefold(), *args])
                         for row in rows:
                             candidates[row['path']] = dict(row)
+                    scope_key = ntpath.normpath(scope).casefold().rstrip("\\")
+                    scope_prefix = scope_key + "\\"
+                    folder_terms = tuple(dict.fromkeys(word.casefold() for word in query.split()[:8]))
+                    for term in folder_terms:
+                        folders = conn.execute(
+                            'SELECT path FROM files WHERE casefold(name)=? AND is_directory=1 '
+                            'AND casefold(path)>=? AND casefold(path)<? LIMIT 8',
+                            (term, scope_prefix, scope_key + ']'),
+                        ).fetchall()
+                        for (folder,) in folders:
+                            prefix = folder.casefold().rstrip("\\") + "\\"
+                            for row in conn.execute(
+                                'SELECT path,name,is_directory,logical_bytes,allocated_bytes,modified_time FROM files '
+                                'WHERE casefold(path)>=? AND casefold(path)<? AND ' + predicate + ' LIMIT 16',
+                                [prefix, prefix[:-1] + ']', *args],
+                            ):
+                                candidates.setdefault(row['path'], dict(row))
+                            if len(candidates) >= 64:
+                                break
+                        if len(candidates) >= 64:
+                            break
                     conn.create_function('approved_preview_path', 1, lambda path:
                         self.index._safe_for_content_index(path, ntpath.splitext(path)[1].casefold(), False),
                         deterministic=True)
@@ -344,7 +366,7 @@ class SemanticIndex:
         end = offset+limit
         return {'items':rows[offset:end], 'candidates':rows, 'offset':offset,
                 'next_offset':end if end < len(rows) else None, 'keyword_only':True,
-                'coverage':reason + ' This preview matches filenames and approved text keywords.'}
+                'coverage':reason + ' This preview matches names, folder paths, and approved text keywords.'}
 
     @staticmethod
     def _order_candidates(candidates, order):

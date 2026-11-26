@@ -83,7 +83,7 @@ class ResponseRuntimeTests(unittest.TestCase):
                 return io.BytesIO(json.dumps({'model_info':{'general.architecture':'example','example.block_count':4}}).encode())
             if payload['options']['num_gpu']==6:raise OSError('Preferred placement unavailable')
             return io.BytesIO(b'{"done":true}')
-        with patch.object(OllamaClient,'_gpu_layers',{}),patch.object(OllamaClient,'_ensure_server'),patch.object(OllamaClient,'ready',return_value=False),\
+        with patch.object(OllamaClient,'_gpu_layers',{}),patch.object(OllamaClient,'_ensure_server'),patch('sage.services.context_budget.ContextBudget.prepare'), patch.object(OllamaClient,'running_model',return_value=None),\
              patch('sage.services.local_ai.urllib.request.build_opener') as opener:
             opener.return_value.open.side_effect=open_request
             client=OllamaClient();client.warm()
@@ -94,7 +94,7 @@ class ResponseRuntimeTests(unittest.TestCase):
 
     def test_preload_reuses_resident_gpu_placement(self):
         with patch.object(OllamaClient,'_gpu_layers',{}),patch.object(OllamaClient,'_ensure_server'),\
-             patch.object(OllamaClient,'ready',return_value=True),\
+             patch('sage.services.context_budget.ContextBudget.prepare'), patch.object(OllamaClient,'running_model',return_value={}),\
              patch('sage.services.local_ai.urllib.request.build_opener') as opener:
             send=opener.return_value.open
             send.return_value=io.BytesIO(b'{"done":true,"load_duration":25000000}')
@@ -108,6 +108,17 @@ class ResponseRuntimeTests(unittest.TestCase):
             self.assertTrue(request.full_url.endswith('/generate'))
             self.assertEqual(json.loads(request.data)['options'],{**client._runtime_options(),'num_predict':1})
             self.assertEqual(client._runtime_options()['num_gpu'],-1)
+
+    def test_compatible_resident_model_skips_preload(self):
+        client = OllamaClient()
+        with patch.object(client, '_ensure_server'), patch.object(client._context_budget(), 'prepare'), \
+             patch.object(client, 'running_model', return_value={'context_length': client._runtime_options()['num_ctx']}), \
+             patch('sage.services.local_ai.urllib.request.build_opener') as opener:
+            timings = {}
+            client.warm(timings=timings)
+            opener.return_value.open.assert_not_called()
+            self.assertTrue(timings['resident_context_reused'])
+            self.assertTrue(client.wait_for_warm(0))
 
     def test_final_investigation_turn_accepts_only_an_answer(self):
         formats=[]

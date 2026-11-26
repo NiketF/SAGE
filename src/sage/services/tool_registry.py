@@ -298,14 +298,15 @@ class ToolRegistry:
                 return {'items':ranked[offset:end],'candidates':ranked,'offset':offset,
                         'next_offset':end if end<len(ranked) else None,'preview_kind':'ranked shortlist',
                         'coverage':'Local similarity ranked '+str(len(ranked))+' candidates from verified names, paths and filters. '
-                                   'The full similarity index is still building. Matches outside this shortlist may be missing.'}
+                                   'Matches outside this shortlist may be missing.'}
         label = 'file type' if type_preview else 'filename'
         for row in candidates:
             row['match_sources'] = [label]
         end = offset+page_size
-        coverage = (waiting or 'Similarity indexing is still running.') + (
+        coverage = ((waiting + ' ') if waiting else '') + (
             ' These files match the selected file types. Their relevance to your specific task is unverified.'
             if type_preview else ' These files match words in their names. Their contents and relevance are unverified.')
+        coverage = coverage.strip()
         if page.get('total_matches',0) > len(candidates):
             coverage += ' This preview shows up to '+str(len(candidates))+' of '+str(page['total_matches'])+' scan matches.'
         return {'items':candidates[offset:end],'candidates':candidates,'offset':offset,
@@ -440,16 +441,16 @@ class ToolRegistry:
                                 end=offset+filters.get('limit',8)
                                 return {'items':candidates[offset:end],'candidates':candidates,'offset':offset,
                                         'next_offset':end if end<len(candidates) else None,'keyword_only':True,
-                                        'coverage':'Local similarity took too long. These are filename and approved-text matches.'}
+                                        'coverage':'Similarity ranking was unavailable. These are name, folder path, or approved-text matches.'}
                             else:
                                 offset=filters.get('offset',0)
                                 end=offset+filters.get('limit',8)
                                 return {'items':ranked[offset:end],'candidates':ranked,'offset':offset,
                                         'next_offset':end if end<len(ranked) else None,'preview_kind':'ranked shortlist',
-                                        'coverage':'Local similarity ranked a shortlist from filename and approved-text matches. '
-                                                   'The full similarity index is still building.'}
+                                        'coverage':'Local similarity ranked a shortlist from name, folder path, and approved-text matches. '
+                                                   'Matches outside this shortlist may be missing.'}
                     preview=self._retained_similarity_preview(semantic_args,query)
-                    if preview.get('items') or ntpath.isabs(query):
+                    if preview.get('items') or ntpath.isabs(query) or self.semantic.state.get('state')=='on_demand':
                         return preview
                 filters['excluded_paths']=tuple(self.scan_changes.removed.values()) if self.scan_changes else ()
                 try:
@@ -808,17 +809,26 @@ class ToolRegistry:
             lines.append(f"File size: {item.get('allocated_display','unavailable')}. Parent: `{ntpath.dirname(path)}`.")
         else:
             direct=item.get('direct_contents',{})
-            lines.append(f"Direct contents: {direct.get('direct_files',0)} files and {direct.get('direct_folders',0)} folders.")
+            files, folders = direct.get('direct_files', 0), direct.get('direct_folders', 0)
+            lines.append(f"Direct contents: {files:,} {'file' if files == 1 else 'files'} "
+                         f"and {folders:,} {'folder' if folders == 1 else 'folders'}.")
             nested=0
             for number,row in enumerate(item.get('largest_direct_children',[])[:6]):
-                rows.append(row);examples=[]
+                rows.append(row)
+                children = []
+                child_label = 'child examples'
                 if row.get('kind')=='folder' and not row.get('is_reparse_point') and nested<2:
-                    children=self.call('list_children',{'path':row['path'],'limit':3}).get('items',[])
-                    rows.extend(children);nested+=1
-                    examples=[ntpath.basename(child['path']) for child in children]
+                    page = self.call('list_children', {'path': row['path'], 'limit': 6})
+                    children = page.get('items', [])
+                    rows.extend(children)
+                    nested += 1
+                    if children and len(children) == page.get('total_children'):
+                        child_label = 'contains'
                 if number<3:
                     line=f"- `{ntpath.basename(row['path'])}` ({row.get('kind','item')}, {row.get('allocated_display','size unavailable')})"
-                    if examples:line+='; child examples: '+', '.join(f'`{name}`' for name in examples)
+                    if children:
+                        names = ', '.join(f"`{ntpath.basename(child['path'])}`" for child in children)
+                        line += f"; {child_label}: {names}"
                     lines.append(line)
             if len(item.get('largest_direct_children',[]))>3:lines.append('Largest three direct items shown; child names are examples.')
         return {'text':'\n'.join(lines),'items':rows}

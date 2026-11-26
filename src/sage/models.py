@@ -82,6 +82,25 @@ class ScanResult:
         parts.reverse()
         return self.volume.drive + "\\" + "\\".join(parts)
 
+    def iter_paths(self):
+        """Yield verified records with their paths and parent paths in one tree pass."""
+        root = self.volume.drive + "\\"
+        yield self.records[self.root_frn], root, None
+        stack = [(root, iter(self.children.get(self.root_frn, ())))]
+        while stack:
+            parent, siblings = stack[-1]
+            frn = next(siblings, None)
+            if frn is None:
+                stack.pop()
+                continue
+            if frn in self.unresolved_frns:
+                continue
+            record = self.records[frn]
+            path = parent + ("" if parent.endswith("\\") else "\\") + record.name
+            yield record, path, parent
+            if record.is_directory and frn in self.children:
+                stack.append((path, iter(self.children[frn])))
+
     @property
     def root_stats(self) -> tuple[int, int, int]:
         return self.stats.get(self.root_frn, (0, 0, 0))
