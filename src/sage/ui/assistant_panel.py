@@ -60,8 +60,9 @@ class AssistantPanel(ttk.Frame):
         header.grid(row=0, column=0, columnspan=2, sticky="ew")
         ttk.Label(header, text="Assistant", style="Section.TLabel", padding=(16, 12, 8, 10)).pack(side="left")
         self.model_status = tk.StringVar(value="Local AI: Loading")
-        ttk.Label(header, textvariable=self.model_status, style="SurfaceMuted.TLabel",
-                  padding=(0, 12, 16, 10)).pack(side="right")
+        self._model_status_label = ttk.Label(header, textvariable=self.model_status, style="SurfaceMuted.TLabel",
+                  padding=(0, 12, 16, 10), cursor="hand2")
+        self._model_status_label.pack(side="right")
         ttk.Separator(self, orient="horizontal").grid(row=1, column=0, columnspan=2, sticky="ew")
 
         # ── Transcript ────────────────────────────────────────────────
@@ -129,14 +130,14 @@ class AssistantPanel(ttk.Frame):
         workflow_bar.grid(row=6,column=0,sticky="ew",pady=(8,0))
         workflow_bar.columnconfigure(0,weight=1)
         self.semantic_text=tk.StringVar(value="Similarity search uses filenames, hierarchy and approved text only.")
-        self.semantic_label=ttk.Label(footer,textvariable=self.semantic_text,style="SurfaceMuted.TLabel",width=1)
+        self.semantic_label=ttk.Label(footer,textvariable=self.semantic_text,style="SurfaceMuted.TLabel",width=1,cursor="hand2")
         self.semantic_label.grid(row=8,column=0,sticky="ew",pady=(4,0))
         self.semantic_label.bind('<Configure>',lambda event:self.semantic_label.configure(wraplength=max(80,event.width)))
         self.assess_button=ttk.Button(workflow_bar,text="Assess drive",command=lambda:
             self._submit_action("Assess the scanned drive: space distribution, supported cleanup options, impact and conclusion.",workflow="assess"))
         self.assess_button.grid(row=0,column=1,padx=(6,0))
         self.stage_text=tk.StringVar(value="Ask naturally. SAGE resolves the target and scope automatically.")
-        self.stage_label=ttk.Label(footer,textvariable=self.stage_text,style="SurfaceMuted.TLabel",width=1)
+        self.stage_label=ttk.Label(footer,textvariable=self.stage_text,style="SurfaceMuted.TLabel",width=1,cursor="hand2")
         self.stage_label.grid(row=7,column=0,sticky="ew",pady=(4,0))
         self.stage_label.bind('<Configure>',lambda event:self.stage_label.configure(wraplength=max(80,event.width)))
 
@@ -149,7 +150,7 @@ class AssistantPanel(ttk.Frame):
         self._dots_label.pack(side="left")
         self.activity_text = tk.StringVar(value="Ready for your question.")
         self._activity_label = ttk.Label(self.activity, textvariable=self.activity_text,
-                                         style="SurfaceMuted.TLabel", width=1, anchor="w", justify="left")
+                                         style="SurfaceMuted.TLabel", width=1, anchor="w", justify="left", cursor="hand2")
         self._activity_label.pack(side="left", padx=(0, 8), fill="x", expand=True)
         self.activity.bind("<Configure>", lambda event:
                            self._activity_label.configure(wraplength=max(80,event.width-48)))
@@ -458,13 +459,28 @@ class AssistantPanel(ttk.Frame):
         self._animate()
         self._schedule_next_phase()
 
+    def bind_ai_download(self, callback) -> None:
+        self._ai_download = callback
+        for widget in (self._model_status_label, self._activity_label, self.semantic_label, self.stage_label):
+            widget.bind("<Button-1>", self._click_ai_download)
+
+    def _click_ai_download(self, _event=None) -> None:
+        callback = getattr(self, "_ai_download", None)
+        texts = (self.model_status.get(), self.activity_text.get(), self.semantic_text.get(), self.stage_text.get())
+        if callback is not None and any("Click here to download" in text for text in texts):
+            callback()
+
     def set_status(self, phase: str) -> None:
         """Called by the backend with a real stage update."""
         self._got_backend_status = True
         self.stage_text.set(phase)
         if phase.startswith(('Explaining ','Finding ')):
             self.target_text.set(phase)
-        if not self._facts_active:self._phase = phase
+        if not self._busy:
+            self._phase = phase
+            self.activity_text.set(phase)
+        elif not self._facts_active:
+            self._phase = phase
         # The existing status channel remains separate from scan-fact presentation.
 
     def _set_thinking_phase(self, text: str) -> None:
@@ -750,6 +766,9 @@ class AssistantPanel(ttk.Frame):
         self._close_suggestions()
         question = self.question.get("1.0", "end-1c").strip()
         if not question or self._busy:
+            return "break"
+        prepare = getattr(self, "prepare_question", None)
+        if prepare is not None and prepare(question):
             return "break"
         self.question.delete("1.0", "end")
         quote = self._quote

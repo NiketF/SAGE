@@ -49,7 +49,10 @@ def relaunch_as_admin() -> bool:
         ctypes.c_int,
     ]
     shell32.ShellExecuteW.restype = wintypes.HINSTANCE
-    project_directory = str(Path(__file__).resolve().parents[4])
+    if getattr(sys, "frozen", False):
+        project_directory = str(Path(sys.executable).resolve().parent)
+    else:
+        project_directory = str(Path(__file__).resolve().parents[4])
     result = shell32.ShellExecuteW(
         None,
         "runas",

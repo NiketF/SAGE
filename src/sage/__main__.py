@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .platform.windows.admin import is_admin, relaunch_as_admin
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[2]
 STARTUP_LOG = PROJECT_ROOT / "sage-startup.log"
 
 
@@ -71,7 +71,8 @@ def main() -> int:
             raise RuntimeError("Administrator access is required to read NTFS MFT data.")
 
         _log("elevated process importing UI")
-        if "--qt" in sys.argv[1:]:
+        frozen = getattr(sys, "frozen", False)
+        if "--qt" in sys.argv[1:] or (frozen and "--tk" not in sys.argv[1:]):
             from .ui.qt_application import run
 
             return run()

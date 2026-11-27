@@ -12,10 +12,10 @@ from types import SimpleNamespace
 
 from shiboken6 import delete, isValid
 
-from PySide6.QtCore import QAbstractItemModel, QModelIndex, QPoint, QRectF, Qt, QTimer
+from PySide6.QtCore import QAbstractItemModel, QEvent, QModelIndex, QObject, QPoint, QRectF, Qt, QTimer
 from PySide6.QtGui import QFont, QGuiApplication, QKeySequence, QPainter, QPalette, QPen, QShortcut, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog,
+    QApplication, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSplitter, QStackedWidget,
     QStyle, QTextBrowser, QTextEdit, QTreeView, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
@@ -24,6 +24,7 @@ from .. import __version__
 from ..config import APP_NAME, APP_SUBTITLE, MIN_WINDOW_SIZE, TREE_BATCH_SIZE, WINDOW_SIZE
 from ..platform.windows.drives import list_ntfs_volumes
 from ..services.evidence import format_bytes
+from ..services.ai_setup import DOWNLOAD_STATUS, OFFER_TEXT, OFFER_TITLE
 from ..services.suggestions import apply_suggestion
 from ..services.local_database import DriveIndex
 from ..services.scan_changes import ScanChanges
@@ -651,6 +652,19 @@ class DriveChart(QWidget):
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, f"{fraction:.0%}")
 
 
+class _DownloadClick(QObject):
+    def __init__(self, window, label):
+        super().__init__(label)
+        self._window = window
+        self._label = label
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.MouseButtonPress and "Click here to download" in self._label.text():
+            self._window._start_local_ai_download()
+            return True
+        return False
+
+
 class Chat(QWidget):
     def __init__(self, window):
         super().__init__(window)
@@ -676,6 +690,7 @@ class Chat(QWidget):
         heading.addWidget(title, 1)
         self.model_status = Field(plain_label("Local AI: Loading"), self._model_status_changed)
         heading.addWidget(self.model_status.widget)
+        self._arm_download_label(self.model_status.widget)
         panel.addLayout(heading)
         self.transcript = QTextBrowser()
         self.transcript.setOpenLinks(False)
@@ -722,6 +737,8 @@ class Chat(QWidget):
         self.status.setWordWrap(True)
         self.semantic_text = Field(plain_label("Similarity search uses filenames, hierarchy and approved text only."))
         self.semantic_text.widget.setWordWrap(True)
+        self._arm_download_label(self.status)
+        self._arm_download_label(self.semantic_text.widget)
         panel.addWidget(self.status)
         panel.addWidget(self.semantic_text.widget)
 
@@ -779,6 +796,9 @@ class Chat(QWidget):
         self.question._armed = False
         if not prompt:
             return
+        prepare = getattr(self, "prepare_question", None)
+        if prepare is not None and prepare(prompt):
+            return
         quote = self._quote
         self.clear_quote()
         if typed:
@@ -827,14 +847,31 @@ class Chat(QWidget):
             self._insert(f"\n\n{speaker}\n")
             self._insert(text, formatted=speaker == "SAGE")
 
+    def _arm_download_label(self, label):
+        label.setCursor(Qt.CursorShape.PointingHandCursor)
+        watcher = _DownloadClick(self.window, label)
+        label.installEventFilter(watcher)
+        label._download_filter = watcher
+
     def _model_status_changed(self, value):
         self._ai_ready = value == "Local AI: Online"
         if self._reply_start is None:
-            self.set_status("Ready for your question." if self._ai_ready else "Local AI is unavailable.")
+            if self._ai_ready:
+                self.set_status("Ready for your question.")
+            elif "Click here to download" in value:
+                self.set_status(value)
+            elif str(value).endswith("Loading"):
+                self.set_status("Loading local AI…")
 
     def set_status(self, phase):
         if not self._ai_ready and phase in {"Ready", "Ready for your question."}:
-            phase = "Loading local AI…" if self.model_status.get().endswith("Loading") else "Local AI is unavailable."
+            current = self.model_status.get()
+            if "Click here to download" in current:
+                phase = current
+            elif str(current).endswith("Loading"):
+                phase = "Loading local AI…"
+            else:
+                phase = DOWNLOAD_STATUS
         self._phase = phase
         self.status.setText(phase)
 
@@ -1046,6 +1083,54 @@ class QtApplication(QWidget, SageController):
     def _bring_to_front(self):
         self.raise_()
         self.activateWindow()
+
+    def _choose_ai_offer(self) -> str:
+        box = QMessageBox(self)
+        box.setWindowTitle(OFFER_TITLE)
+        box.setText(OFFER_TEXT)
+        download = box.addButton("Download local AI", QMessageBox.ButtonRole.AcceptRole)
+        today = box.addButton("Ignore for today", QMessageBox.ButtonRole.ActionRole)
+        later = box.addButton("Remind me in 3 days", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is download:
+            return "download"
+        if clicked is today:
+            return "today"
+        if clicked is later:
+            return "later"
+        return "dismiss"
+
+    def _open_ai_progress(self, message: str) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle(OFFER_TITLE)
+        dialog.setModal(False)
+        layout = QVBoxLayout(dialog)
+        label = QLabel(message)
+        label.setWordWrap(True)
+        label.setMinimumWidth(420)
+        layout.addWidget(label)
+        bar = QProgressBar()
+        bar.setRange(0, 0)
+        layout.addWidget(bar)
+        dialog.show()
+        self._ai_progress = dialog
+
+    def _set_ai_progress(self, message: str) -> None:
+        dialog = self._ai_progress
+        if dialog is None or not isValid(dialog):
+            return
+        label = dialog.findChild(QLabel)
+        if label is not None:
+            label.setText(message)
+
+    def _close_ai_progress(self) -> None:
+        dialog = self._ai_progress
+        self._ai_progress = None
+        if dialog is not None and isValid(dialog):
+            dialog.close()
+            dialog.deleteLater()
 
     def _destroy_view(self):
         self._closed = True

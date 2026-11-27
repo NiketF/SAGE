@@ -26,6 +26,10 @@ from ..services.local_ai import OllamaClient
 from ..services.conversation import DriveAssistant as ConversationAssistant
 from ..services.scanner import analyze_sizes, scan_ntfs
 from ..services.scan_timing import write_ai_timings, write_scan_timings
+from ..services.ai_setup import (
+    DOWNLOAD_STATUS, OFFER_TEXT, OFFER_TITLE, ignore_for_today, install_local_ai, prompt_due, remind_in_days, setup_required,
+)
+from ..services.removal_inventory import requests_removal_inventory
 from ..services.suggestions import suggest, warm
 from .assistant_panel import AssistantPanel
 from .styles import ACCENT, SURFACE, TEXT, TEXT_SECONDARY, configure_styles
@@ -87,7 +91,12 @@ class SageController:
 
         self._ai_status_job = None
         self._ai_timings = None
+        self._ai_needs_setup = False
+        self._ai_download_running = False
+        self._ai_offer_shown = False
+        self._ai_progress = None
         self._build_ui()
+        self._wire_ai_download()
         self.after(50, self._drain_events)
         self.after(200, self._bring_to_front)
         self._warm_ai()
@@ -117,7 +126,7 @@ class SageController:
             except RuntimeError as exc:
                 if timings is not None:
                     timings.update(status="failed", error_type=type(exc).__name__)
-                status = f"Local AI unavailable: {exc}"
+                status = DOWNLOAD_STATUS if setup_required() else f"Local AI could not start: {exc}"
             if timings is None:
                 self._events.put(("ai_status", client.ready(), status))
                 return
@@ -238,14 +247,18 @@ class SageController:
                 event = self._events.get_nowait()
                 if event[0] == "ai_status":
                     _, ready, startup_status = event[:3]
-                    self.assistant_panel.model_status.set("Local AI: Online" if ready else "Local AI: Offline")
+                    self._apply_ai_status(ready, startup_status)
                     if len(event) > 3:
                         self._ai_timings["startup"] = event[3]
                         event[3]["status_handoff_seconds"] = round(time.monotonic()-event[4], 3)
                         write_ai_timings(self._ai_timings)
-                    if startup_status and not self._assistant_busy:
-                        self.assistant_panel.set_status(startup_status)
                     self._ai_status_job = self.after(5000, self._refresh_ai_status)
+                    continue
+                if event[0] == "ai_progress":
+                    self._set_ai_progress(event[1])
+                    continue
+                if event[0] == "ai_progress_done":
+                    self._finish_ai_download(event[1])
                     continue
                 if event[0] == "volumes_loaded":
                     self._on_volumes_loaded(*event[1:])
@@ -585,8 +598,105 @@ class SageController:
         self._conversation.cancel_reply()
 
 
+    def _wire_ai_download(self) -> None:
+        panel = getattr(self, "assistant_panel", None)
+        if panel is None:
+            return
+        panel.prepare_question = self.prepare_question
+        if hasattr(panel, "bind_ai_download"):
+            panel.bind_ai_download(self._start_local_ai_download)
+
+    def _runs_without_model(self, question: str) -> bool:
+        """Removal checks and numbered choices stay available before the model is installed."""
+        if requests_removal_inventory(question):
+            return True
+        pending = getattr(self._conversation, "_subject_choice", None)
+        return bool(pending) and question.strip().isdigit()
+
+    def prepare_question(self, question: str) -> bool:
+        """Start the local AI download instead of sending a question that needs it."""
+        if not self._ai_needs_setup or self._runs_without_model(question):
+            return False
+        self._start_local_ai_download()
+        return True
+
+    def _apply_ai_status(self, ready: bool, startup_status: str | None) -> None:
+        panel = self.assistant_panel
+        if ready:
+            self._ai_needs_setup = False
+            panel.model_status.set("Local AI: Online")
+            if startup_status and not self._assistant_busy:
+                panel.set_status(startup_status)
+            if panel.semantic_text.get() == DOWNLOAD_STATUS:
+                panel.semantic_text.set("Similarity search uses filenames, hierarchy and approved text only.")
+            return
+        self._ai_needs_setup = setup_required()
+        if OllamaClient.loading.is_set() and not self._ai_needs_setup:
+            panel.model_status.set("Local AI: Loading")
+            return
+        if self._ai_needs_setup:
+            panel.model_status.set(DOWNLOAD_STATUS)
+            panel.semantic_text.set(DOWNLOAD_STATUS)
+            if not self._assistant_busy:
+                panel.set_status(DOWNLOAD_STATUS)
+            if prompt_due() and not self._ai_offer_shown and not self._ai_download_running:
+                self._ai_offer_shown = True
+                self.after(300, self._present_ai_offer)
+            return
+        panel.model_status.set("Local AI: Offline")
+        if startup_status and not self._assistant_busy:
+            panel.set_status(startup_status)
+
+    def _present_ai_offer(self) -> None:
+        choice = self._choose_ai_offer()
+        if choice == "download":
+            self._start_local_ai_download()
+        elif choice == "today":
+            ignore_for_today()
+        elif choice == "later":
+            remind_in_days(3)
+
+    def _choose_ai_offer(self) -> str:
+        return "dismiss"
+
+    def _open_ai_progress(self, message: str) -> None:
+        return None
+
+    def _set_ai_progress(self, message: str) -> None:
+        return None
+
+    def _close_ai_progress(self) -> None:
+        return None
+
+    def _start_local_ai_download(self) -> None:
+        if self._ai_download_running:
+            return
+        self._ai_download_running = True
+        self._open_ai_progress("Preparing the local AI…")
+
+        def worker() -> None:
+            try:
+                install_local_ai(lambda message: self._events.put(("ai_progress", message)))
+                self._events.put(("ai_progress_done", None))
+            except Exception as exc:
+                self._events.put(("ai_progress_done", str(exc)))
+
+        threading.Thread(target=worker, daemon=True, name="sage-ai-setup").start()
+
+    def _finish_ai_download(self, error: str | None) -> None:
+        self._ai_download_running = False
+        self._close_ai_progress()
+        if error:
+            self._messages.showerror(APP_NAME, error)
+            return
+        self._ai_needs_setup = False
+        self.assistant_panel.model_status.set("Local AI: Loading")
+        self._warm_ai()
+
     def _answer(self, question: str, quoted: str = "") -> str | None:
         conversation = self._conversation
+        if self.prepare_question(question):
+            return None
         if self._file_operation_running:
             return "Wait for the current Windows operation to finish, then ask again."
         if self._assistant_busy:
@@ -1139,6 +1249,56 @@ class SageApplication(SageController, tk.Tk):
 
         self._initialize_controller()
         self.protocol("WM_DELETE_WINDOW", self._close)
+
+    def _choose_ai_offer(self) -> str:
+        dialog = tk.Toplevel(self)
+        dialog.title(OFFER_TITLE)
+        dialog.transient(self)
+        dialog.resizable(False, False)
+        dialog.grab_set()
+        choice = {"value": "dismiss"}
+        ttk.Label(dialog, text=OFFER_TEXT, wraplength=440, justify="left").pack(padx=18, pady=(16, 12))
+        row = ttk.Frame(dialog)
+        row.pack(padx=18, pady=(0, 16))
+
+        def pick(value: str) -> None:
+            choice["value"] = value
+            dialog.destroy()
+
+        ttk.Button(row, text="Download local AI", command=lambda: pick("download")).pack(side="left")
+        ttk.Button(row, text="Ignore for today", command=lambda: pick("today")).pack(side="left", padx=(8, 0))
+        ttk.Button(row, text="Remind me in 3 days", command=lambda: pick("later")).pack(side="left", padx=(8, 0))
+        dialog.protocol("WM_DELETE_WINDOW", lambda: pick("dismiss"))
+        dialog.update_idletasks()
+        dialog.geometry(f"+{self.winfo_rootx() + 80}+{self.winfo_rooty() + 80}")
+        self.wait_window(dialog)
+        return choice["value"]
+
+    def _open_ai_progress(self, message: str) -> None:
+        dialog = tk.Toplevel(self)
+        dialog.title(OFFER_TITLE)
+        dialog.transient(self)
+        dialog.resizable(False, False)
+        ttk.Label(dialog, text=message, wraplength=440, justify="left").pack(padx=18, pady=(16, 8))
+        bar = ttk.Progressbar(dialog, mode="indeterminate", length=440)
+        bar.pack(padx=18, pady=(0, 16))
+        bar.start(12)
+        dialog.update_idletasks()
+        dialog.geometry(f"+{self.winfo_rootx() + 80}+{self.winfo_rooty() + 120}")
+        self._ai_progress = dialog
+
+    def _set_ai_progress(self, message: str) -> None:
+        dialog = self._ai_progress
+        if dialog is None or not dialog.winfo_exists():
+            return
+        label = dialog.winfo_children()[0]
+        label.configure(text=message)
+
+    def _close_ai_progress(self) -> None:
+        dialog = self._ai_progress
+        self._ai_progress = None
+        if dialog is not None and dialog.winfo_exists():
+            dialog.destroy()
 
     def _bring_to_front(self) -> None:
         """Make the post-UAC window visible instead of leaving it behind the caller."""
