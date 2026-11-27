@@ -16,7 +16,7 @@ from PySide6.QtCore import QAbstractItemModel, QModelIndex, QPoint, QRectF, Qt, 
 from PySide6.QtGui import QFont, QGuiApplication, QKeySequence, QPainter, QPalette, QPen, QShortcut, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog,
-    QLabel, QLineEdit, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSplitter, QStackedWidget,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSplitter, QStackedWidget,
     QStyle, QTextBrowser, QTextEdit, QTreeView, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -24,6 +24,7 @@ from .. import __version__
 from ..config import APP_NAME, APP_SUBTITLE, MIN_WINDOW_SIZE, TREE_BATCH_SIZE, WINDOW_SIZE
 from ..platform.windows.drives import list_ntfs_volumes
 from ..services.evidence import format_bytes
+from ..services.suggestions import apply_suggestion
 from ..services.local_database import DriveIndex
 from ..services.scan_changes import ScanChanges
 from .application import SORT_MODES, SageController
@@ -430,18 +431,194 @@ class RetainedTree(QTreeWidget):
 
 
 class Composer(QTextEdit):
-    def __init__(self, parent, submit):
+    """Question box. Path suggestions appear only while Left Ctrl is held."""
+
+    # Qt on Windows reports both Ctrl keys as virtual key 0x11. The side is this bit
+    # on nativeModifiers (WindowsNativeModifiers::ControlLeft). 0xA2 is the rare raw code.
+    _CONTROL_LEFT = 0x00000002
+    _VK_LCONTROL = 0xA2
+
+    def __init__(self, parent, submit, suggest=None):
         super().__init__(parent)
         self.submit = submit
+        self._suggest = suggest
+        self._fragment = None
+        self._armed = False
+        self._applying = False
+        self._ctrl_completion = False
         self.setAcceptRichText(False)
-        self.setPlaceholderText("Ask about your drive or a file")
+        self.setPlaceholderText("Hold Left Ctrl while typing a file or folder name")
         self.setAccessibleName("Ask SAGE")
         self.setFixedHeight(76)
+        self._popup = QListWidget(parent)
+        self._popup.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._popup.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._popup.setAccessibleName("Path suggestions")
+        self._popup.itemClicked.connect(self._accept_item)
+        self._popup.hide()
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(40)
+        self._timer.timeout.connect(self._refresh_suggestions)
+        self.textChanged.connect(self._schedule_suggestions)
+
+    def _schedule_suggestions(self):
+        if self._applying:
+            return
+        if not self._ctrl_completion:
+            self._timer.stop()
+            self._popup.hide()
+            self._armed = False
+            return
+        self._timer.start()
+
+    def _refresh_suggestions(self):
+        if self._applying or self._suggest is None or not self._ctrl_completion:
+            self._popup.hide()
+            self._armed = False
+            return
+        cursor = self.textCursor()
+        if cursor.hasSelection():
+            self._popup.hide()
+            return
+        fragment, rows = self._suggest(self.toPlainText(), cursor.position())
+        self._fragment = fragment
+        self._armed = False
+        self._popup.clear()
+        if not rows:
+            self._popup.hide()
+            return
+        for row in rows:
+            item = QListWidgetItem(row.path)
+            item.setData(Qt.ItemDataRole.UserRole, row.path)
+            item.setToolTip(row.path)
+            self._popup.addItem(item)
+        self._place_suggestions()
+        self._popup.raise_()
+        self._popup.show()
+
+    def _place_suggestions(self):
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        height = min(240, max(28, self._popup.count() * 24 + 8))
+        width = max(self.width(), 420)
+        origin = self.mapTo(parent, QPoint(0, 0))
+        self._popup.setGeometry(origin.x(), max(0, origin.y() - height), width, height)
+
+    def _accept_item(self, item):
+        path = item.data(Qt.ItemDataRole.UserRole)
+        if not path or self._fragment is None:
+            return
+        updated, position = apply_suggestion(self.toPlainText(), self._fragment, path)
+        self._ctrl_completion = False
+        self._applying = True
+        self.setPlainText(updated)
+        cursor = self.textCursor()
+        cursor.setPosition(min(position, len(updated)))
+        self.setTextCursor(cursor)
+        self._applying = False
+        self._armed = False
+        self._popup.hide()
+        self.setFocus()
+
+    def _accept_current(self):
+        item = self._popup.currentItem()
+        if item is not None:
+            self._accept_item(item)
+
+    def _move_suggestion(self, key):
+        count = self._popup.count()
+        if not count:
+            return
+        row = self._popup.currentRow() if self._armed else -1
+        if key == Qt.Key.Key_Down:
+            row = 0 if row < 0 else min(count - 1, row + 1)
+        else:
+            row = count - 1 if row < 0 else max(0, row - 1)
+        self._armed = True
+        self._popup.setCurrentRow(row)
+
+    def _hide_if_inactive(self):
+        if self._applying or QApplication.focusWidget() is self:
+            return
+        self._popup.hide()
+        self._armed = False
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        QTimer.singleShot(180, self._hide_if_inactive)
+
+    @classmethod
+    def _left_control_held(cls, event):
+        """True only for the left Ctrl key. Right Ctrl keeps copy, paste, and undo."""
+        return bool(event.nativeModifiers() & cls._CONTROL_LEFT) or event.nativeVirtualKey() == cls._VK_LCONTROL
+
+    def _completion_text(self, event):
+        """The character Left Ctrl would otherwise swallow, so the name can be typed."""
+        if event.modifiers() & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier):
+            return None
+        text = event.text()
+        if len(text) == 1 and text.isprintable() and ord(text) >= 32:
+            return text
+        key = event.key()
+        shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        virtual = event.nativeVirtualKey()
+        if 0x41 <= virtual <= 0x5A:
+            return chr(ord("A" if shift else "a") + virtual - 0x41)
+        if 0x30 <= virtual <= 0x39 and not shift:
+            return chr(virtual)
+        # OEM virtual keys stay stable when Ctrl would otherwise hide the character.
+        symbol = {
+            0x20: " ", 0xBA: ";", 0xBD: "-", 0xBE: ".", 0xBF: "/", 0xDC: "\\", 0xE2: "\\",
+        }.get(virtual)
+        if symbol is not None and not shift:
+            return symbol
+        if Qt.Key.Key_A <= key <= Qt.Key.Key_Z:
+            return chr(ord("A" if shift else "a") + key - Qt.Key.Key_A)
+        if Qt.Key.Key_0 <= key <= Qt.Key.Key_9 and not shift:
+            return chr(ord("0") + key - Qt.Key.Key_0)
+        punctuation = {
+            Qt.Key.Key_Space: " ", Qt.Key.Key_Backslash: "\\", Qt.Key.Key_Slash: "/",
+            Qt.Key.Key_Period: ".", Qt.Key.Key_Minus: "-", Qt.Key.Key_Underscore: "_",
+            Qt.Key.Key_Colon: ":", Qt.Key.Key_Semicolon: ";",
+        }
+        return punctuation.get(key)
 
     def keyPressEvent(self, event):
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+        left_ctrl = self._left_control_held(event)
+        enter = event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+        shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if self._popup.isVisible() and self._popup.count():
+            if event.key() == Qt.Key.Key_Escape:
+                self._ctrl_completion = False
+                self._popup.hide()
+                self._armed = False
+                return
+            if event.key() in (Qt.Key.Key_Down, Qt.Key.Key_Up):
+                self._move_suggestion(event.key())
+                return
+            if self._armed and (event.key() == Qt.Key.Key_Tab or (enter and not shift)):
+                self._accept_current()
+                return
+        if enter and not shift:
+            self._ctrl_completion = False
+            self._popup.hide()
+            self._armed = False
             self.submit()
             return
+        if left_ctrl:
+            plain = self._completion_text(event)
+            if plain is not None:
+                self._ctrl_completion = True
+                self.textCursor().insertText(plain)
+                return
+            if event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+                self._ctrl_completion = True
+                super().keyPressEvent(event)
+                return
+        elif (event.text() and event.text().isprintable()) or event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+            self._ctrl_completion = False
         super().keyPressEvent(event)
 
 
@@ -520,7 +697,7 @@ class Chat(QWidget):
         self.actions_host.hide()
         self.selected = self._context_row(panel, self.clear_selected_item)
         self.quote = self._context_row(panel, self.clear_quote)
-        self.question = Composer(self, self.submit)
+        self.question = Composer(self, self.submit, self.window._path_suggestions)
         panel.addWidget(self.question)
         controls = QHBoxLayout()
         panel.addLayout(controls)
@@ -598,6 +775,8 @@ class Chat(QWidget):
             return
         typed = prompt is None
         prompt = (self.question.toPlainText() if typed else prompt).strip()
+        self.question._popup.hide()
+        self.question._armed = False
         if not prompt:
             return
         quote = self._quote

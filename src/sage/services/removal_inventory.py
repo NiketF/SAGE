@@ -1,0 +1,403 @@
+"""Decide what can be deleted in any scanned folder.
+
+Windows refusals are stored in the sensitive-item database. A registered
+installation or packaged app that Windows allows to be deleted is offered with
+a delete action. Personal files, system components, links, and anything Windows
+did not identify as an installation are not offered.
+"""
+
+from __future__ import annotations
+
+import ntpath
+import os
+import re
+import time
+from dataclasses import dataclass, field
+
+from ..platform.windows.delete_access import package_roots, personal_folders, probe
+from .cleanup import CleanupSuggestion, find_cleanup_suggestions
+from .evidence import format_bytes
+from .known_folders import describe
+from .profile import installed_apps
+from .retrieval import ScanEvidence
+from .sensitive_store import SensitiveStore
+
+_MAX_BUTTONS = 12
+_MAX_PROBES = 48
+_MAX_CHILDREN = 200
+
+_INVENTORY = re.compile(
+    r"\b(?:what|which|anything|something)\b.{0,48}\b(?:can|could|should|may|safe)\b.{0,40}\b(?:delete|remove|uninstall|erase)\b"
+    r"|\b(?:safe|okay|ok)\s+to\s+(?:delete|remove|uninstall|erase)\b"
+    r"|\bwhat\b.{0,24}\b(?:to delete|to remove|to uninstall)\b"
+    r"|\b(?:can|could|should|may)\s+i\s+(?:safely\s+)?(?:delete|remove|uninstall|erase)\b",
+    re.I | re.S,
+)
+_DIRECT = re.compile(r"^\s*(?:please\s+)?(?:delete|remove|uninstall|erase)\b", re.I)
+_IMPACT = re.compile(r"\b(?:affect|effect|lose|loss|consequences?|break|happen|impact)\b", re.I)
+
+
+def requests_removal_inventory(question: str) -> bool:
+    """A request for items to remove, not a question about the effect of removal."""
+    inventory = bool(_INVENTORY.search(question) or _DIRECT.search(question))
+    if not inventory:
+        return False
+    if _IMPACT.search(question) and not _INVENTORY.search(question):
+        return False
+    return True
+
+
+# Words that name the question, not a file or folder. A leftover token means the
+# path is not the only target, so name resolution stays in charge.
+_AREA_WORDS = frozenset(
+    "what which anything something can could should may i we you safely safe to "
+    "delete remove uninstall erase please the a an my your our in inside within "
+    "under from of on for this that these those folder folders file files items "
+    "item directory location and or it them there here scanned drive do does is "
+    "are ok okay not be me just show list all any some".split()
+)
+
+
+def removal_area_path(question: str, paths: list[str]) -> str | None:
+    """The one verified path a removal question is about, when no other name remains."""
+    if len(paths) != 1 or not requests_removal_inventory(question):
+        return None
+    remaining = question
+    path = paths[0]
+    for spelling in {path, path.replace("\\", "/")}:
+        remaining = remaining.replace(spelling, " ")
+    tokens = re.findall(r"[^\W_]+", remaining.casefold())
+    if any(token not in _AREA_WORDS and not token.isdigit() for token in tokens):
+        return None
+    return path
+
+
+@dataclass
+class RemovalReport:
+    text: str
+    suggestions: list[CleanupSuggestion] = field(default_factory=list)
+
+
+def inventory_report(evidence: ScanEvidence, scope: str, store: SensitiveStore, *,
+                     probe_path=probe, apps=None, packages=None, personal=None,
+                     changes=None) -> RemovalReport:
+    item = evidence.inspect(scope)
+    if "error" in item:
+        return RemovalReport(item.get("error") or "That folder is not in the current scan.")
+    if item.get("is_reparse_point"):
+        return RemovalReport(f"`{item['path']}` is a link. SAGE does not delete through links.")
+    if changes and changes.is_removed(item["path"]):
+        return RemovalReport(f"`{item['path']}` was removed after the scan. Refresh before reviewing it again.")
+
+    deadline = time.monotonic() + 0.6
+    installations = apps if apps is not None else installed_apps(seconds=0.35)
+    packaged = packages if packages is not None else package_roots(deadline)
+    personal_roots = personal if personal is not None else personal_folders()
+    candidates = _candidates(evidence, item, installations, packaged, personal_roots)
+    cleanup = []
+    if evidence.result.sizes_complete:
+        cleanup = find_cleanup_suggestions(evidence.result, scope=item["path"])
+
+    offered: list[CleanupSuggestion] = []
+    blocked: list[dict] = []
+    probes = 0
+    seen = 0
+    for candidate in candidates:
+        seen += 1
+        if len(offered) >= _MAX_BUTTONS:
+            seen -= 1
+            break
+        if candidate["policy"]:
+            refusal = {"path": candidate["path"], "name": candidate["name"], "source": "install_policy",
+                       "reason": "Windows marks this registration as a system component or not removable.",
+                       "owner": None, "win_error": None, "attributes": None}
+            store.record(candidate["path"], reason=refusal["reason"], source=refusal["source"],
+                         metadata={"title": candidate["name"]})
+            blocked.append(refusal)
+            continue
+        if probes >= _MAX_PROBES:
+            seen -= 1
+            break
+        probes += 1
+        try:
+            refusal = probe_path(candidate["path"])
+        except OSError:
+            continue
+        if refusal:
+            store.record(candidate["path"], reason=refusal["reason"], source=refusal["source"],
+                         owner=refusal.get("owner"), attributes=refusal.get("attributes"),
+                         win_error=refusal.get("win_error"), metadata={"title": candidate["name"]})
+            blocked.append({**refusal, "name": candidate["name"]})
+            continue
+        if store.get(candidate["path"]):
+            store.forget(candidate["path"])
+        offered.append(_suggestion(candidate))
+
+    offered_keys = {ntpath.normcase(suggestion.path) for suggestion in offered}
+    for suggestion in cleanup:
+        if len(offered) >= _MAX_BUTTONS:
+            break
+        key = ntpath.normcase(suggestion.path)
+        if key in offered_keys or any(_inside(key, other) or _inside(other, key) for other in offered_keys):
+            continue
+        if probes >= _MAX_PROBES:
+            break
+        probes += 1
+        try:
+            refusal = probe_path(suggestion.path)
+        except OSError:
+            continue
+        if refusal:
+            store.record(suggestion.path, reason=refusal["reason"], source=refusal["source"],
+                         owner=refusal.get("owner"), attributes=refusal.get("attributes"),
+                         win_error=refusal.get("win_error"), metadata={"title": suggestion.title})
+            blocked.append({**refusal, "name": suggestion.title})
+            continue
+        offered.append(suggestion)
+        offered_keys.add(key)
+
+    personal_scope = _personal(item["path"], personal_roots)
+    return RemovalReport(
+        _text(item, offered, blocked, len(candidates) - seen, personal_scope,
+              children=_children(evidence, item), sizes_complete=bool(evidence.result.sizes_complete)),
+        offered,
+    )
+
+
+def confirm_removable(evidence: ScanEvidence, path: str, store: SensitiveStore, *,
+                      probe_path=probe, apps=None, packages=None, personal=None) -> CleanupSuggestion | None:
+    """Re-check one earlier delete action. A Windows refusal is recorded and the action stops."""
+    report = inventory_report(evidence, path, store, probe_path=probe_path, apps=apps, packages=packages, personal=personal)
+    key = ntpath.normcase(ntpath.normpath(path))
+    for suggestion in report.suggestions:
+        if ntpath.normcase(suggestion.path) == key and suggestion.action == "delete_allowed":
+            return suggestion
+    return None
+
+
+def _candidates(evidence, item, installations, packaged, personal_roots) -> list[dict]:
+    scope = item["path"]
+    found: dict[str, dict] = {}
+
+    def add(path, name, kind, policy=False):
+        inspected = evidence.inspect(path)
+        if "error" in inspected or inspected.get("is_reparse_point"):
+            return
+        if not ntpath.splitdrive(inspected["path"])[1].strip("\\/"):
+            return
+        if inspected.get("shared_storage") and not inspected["shared_storage"].get("allocation_counted_here", True):
+            return
+        if not ScanEvidence.within(inspected["path"], scope):
+            return
+        key = ntpath.normcase(inspected["path"])
+        current = found.get(key)
+        if current and not current["policy"] and policy:
+            return
+        found[key] = {"path": inspected["path"], "name": name or ntpath.basename(inspected["path"]),
+                      "kind": kind, "policy": policy, "allocated": inspected.get("allocated_bytes") or 0,
+                      "display": inspected.get("allocated_display") or "size pending"}
+
+    for app in installations or []:
+        location = app.get("location")
+        if not isinstance(location, str):
+            continue
+        policy = bool(app.get("system_component") or app.get("no_remove"))
+        if app.get("child_or_update") and not policy:
+            continue
+        add(location, str(app.get("name") or ""), "installation", policy)
+    for package in packaged or []:
+        add(package.get("location", ""), str(package.get("name") or ""), "package", False)
+    for child in _children(evidence, item):
+        if _has_package_manifest(child):
+            add(child["path"], child.get("name") or ntpath.basename(child["path"]), "package", False)
+
+    rows = list(found.values())
+    scope_key = ntpath.normcase(scope)
+    exact = [row for row in rows if ntpath.normcase(row["path"]) == scope_key]
+    if exact and not exact[0]["policy"]:
+        rows = exact
+    else:
+        # A system component asked about directly is still explained and recorded.
+        # It is never offered; removable registrations inside it still are.
+        policy = [row for row in rows if row["policy"]]
+        normal = _outermost([row for row in rows if not row["policy"] and ntpath.normcase(row["path"]) != scope_key])
+        rows = policy + normal
+    rows.sort(key=lambda row: row["allocated"], reverse=True)
+    return rows
+
+
+def _children(evidence, item) -> list[dict]:
+    if item.get("kind") == "file" or item.get("is_reparse_point"):
+        return []
+    result = evidence.result
+    records = []
+    for frn in result.children.get(item["frn"], ()):
+        record = result.records.get(frn)
+        if record is None or record.hardlink_to:
+            continue
+        path = result.path_for(frn)
+        if path:
+            records.append(evidence.inspect(path))
+    records = [row for row in records if "error" not in row]
+    records.sort(key=lambda row: row.get("allocated_bytes") or 0, reverse=True)
+    return records[:_MAX_CHILDREN]
+
+
+def _has_package_manifest(item: dict) -> bool:
+    if item.get("kind") != "folder" or item.get("is_reparse_point"):
+        return False
+    manifest = ntpath.join(item["path"], "AppxManifest.xml")
+    try:
+        info = os.lstat(manifest)
+    except OSError:
+        return False
+    return not bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _personal(path: str, roots: tuple[str, ...] | list[str]) -> bool:
+    return any(ScanEvidence.within(path, root) for root in roots)
+
+
+def _outermost(rows: list[dict]) -> list[dict]:
+    kept = []
+    ordered = sorted(rows, key=lambda row: len(ntpath.normcase(row["path"])))
+    for row in ordered:
+        key = ntpath.normcase(row["path"])
+        if any(_inside(key, ntpath.normcase(other["path"])) for other in kept):
+            continue
+        kept.append(row)
+    return kept
+
+
+def _inside(path: str, parent: str) -> bool:
+    parent = parent.rstrip("\\")
+    return path != parent and path.startswith(parent + "\\")
+
+
+def _suggestion(candidate: dict) -> CleanupSuggestion:
+    kind = "Installed package" if candidate["kind"] == "package" else "Registered installation"
+    reason = (f"{kind}. Windows allowed this item to be deleted. "
+              "Deleting it removes those program files. Other software that uses it may stop working. "
+              "Data kept outside this folder may remain.")
+    return CleanupSuggestion(candidate["path"], candidate["name"], reason, candidate["allocated"], False, "delete_allowed")
+
+
+def _text(item, offered, blocked, unchecked, personal_scope, *, children, sizes_complete) -> str:
+    """Answer for this path from the scan, the registration check, and Windows."""
+    path = item["path"]
+    offered_here = any(_same(suggestion.path, path) for suggestion in offered)
+    blocked_here = [row for row in blocked if _same(row.get("path"), path)]
+    lines = [_verdict(path, offered, offered_here)]
+    lines.append(_about(item, personal_scope, sizes_complete, explain_role=not offered_here))
+    if offered:
+        lines.append("Windows allowed these items to be deleted. Confirming a button deletes that item permanently and skips the Recycle Bin.")
+        for number, suggestion in enumerate(offered, 1):
+            lines.append(f"{number}. `{suggestion.path}` — {format_bytes(suggestion.allocated)}. {suggestion.title}. {suggestion.reason}")
+        if personal_scope and not offered_here:
+            lines.append("Other personal files in this folder stay. They are not part of those installations.")
+    if blocked_here and not offered and len(blocked) == 1:
+        lines.append(_refusal_sentence(blocked_here[0]))
+    elif blocked:
+        lines.append("Windows did not allow these registered items to be deleted:")
+        for refusal in blocked[:8]:
+            owner = f" Owner: {refusal['owner']}." if refusal.get("owner") else ""
+            lines.append(f"- `{refusal.get('path')}` — {refusal.get('name')}. {refusal.get('reason')}{owner}")
+        if len(blocked) > 8:
+            lines.append(f"{len(blocked) - 8} more refused items are in the sensitive-item database.")
+    if not offered and not blocked:
+        lines.append(_unregistered_reason(item, personal_scope, sizes_complete))
+        listed = _contents(children)
+        if listed:
+            lines.append("Largest items inside. None of these is a registered installation or package, so none is offered:")
+            lines.extend(listed)
+    if unchecked:
+        lines.append(f"{unchecked} further registered items were not checked in this pass. Ask again to continue from the largest remaining items.")
+    return "\n".join(line for line in lines if line)
+
+
+def _verdict(path, offered, offered_here) -> str:
+    if offered_here:
+        return f"Yes. `{path}` can be deleted."
+    if offered:
+        return f"No. `{path}` itself is not deleted. Items inside it can be."
+    return f"No. `{path}` is not offered for deletion."
+
+
+def _about(item, personal_scope, sizes_complete, *, explain_role) -> str:
+    path = item["path"]
+    kind = item.get("kind") or "item"
+    size = item.get("allocated_display")
+    if not sizes_complete or size in (None, "pending"):
+        measure = "Its size is still being measured."
+    else:
+        measure = f"It uses {size}."
+    if kind == "drive":
+        parts = [f"This is the drive itself. {measure} A drive is not a file you can remove."]
+    elif kind == "file":
+        parts = [f"This is a file. {measure}"]
+    else:
+        count = item.get("child_count")
+        if count == 0:
+            contents = "The scan shows no direct items inside it."
+        elif isinstance(count, int):
+            contents = f"The scan shows {count} direct item{'' if count == 1 else 's'}."
+        else:
+            contents = ""
+        parts = [f"This is a folder. {measure} {contents}".strip()]
+    known = describe(path) if explain_role else None
+    if known and not known.get("inside"):
+        parts.append(f"This matches a known location: {known['what']} {known['advice']}")
+    elif known and known.get("inside"):
+        what = known["what"].rstrip(".")
+        if what[:1].isupper():
+            what = what[0].lower() + what[1:]
+        parts.append(f"It is inside `{known['inside']}`, {what}.")
+    if personal_scope and not (known and not known.get("inside")):
+        parts.append("Windows lists this location among your personal folders.")
+    shared = item.get("shared_storage") or {}
+    if shared and not shared.get("allocation_counted_here", True):
+        parts.append("Its storage is shared with another path, so deleting this path may free no space.")
+    return " ".join(part for part in parts if part)
+
+
+def _unregistered_reason(item, personal_scope, sizes_complete) -> str:
+    kind = item.get("kind")
+    if kind == "drive":
+        reason = "SAGE does not delete a drive. No installed program or packaged app is registered at the drive root."
+    elif kind == "file":
+        reason = ("It is not a registered installation or package. "
+                  "This check does not delete an ordinary file, because the file may be the only copy of something you still need.")
+    else:
+        reason = ("Windows has no installed program or packaged app registered at this folder, so there is no uninstall to run. "
+                  "Deleting it would remove the folder and everything stored in it without an uninstall record.")
+        if personal_scope:
+            reason += " The personal files here are left for you to review; they are not treated as safe to delete from this check."
+    if kind != "file" and not sizes_complete:
+        reason += " Cleanup locations were not checked, because folder sizes are still being measured."
+    elif kind == "folder":
+        reason += " No cleanup location in this folder was eligible either."
+    count = item.get("child_count") or 0
+    if kind == "folder" and count > _MAX_CHILDREN:
+        reason += (f" Only the {_MAX_CHILDREN} largest direct children were checked for a package manifest. "
+                   "Programs Windows has registered were still matched by their recorded location.")
+    return reason
+
+
+def _refusal_sentence(refusal) -> str:
+    owner = f" Owner: {refusal['owner']}." if refusal.get("owner") else ""
+    return f"{refusal.get('reason')}{owner} It is stored in the sensitive-item database and is not given a delete button."
+
+
+def _contents(children) -> list[str]:
+    lines = []
+    for child in children[:5]:
+        if "error" in child:
+            continue
+        kind = "link" if child.get("is_reparse_point") else (child.get("kind") or "item")
+        size = child.get("allocated_display") or "size pending"
+        lines.append(f"- `{child.get('path')}` — {size}, {kind}.")
+    return lines
+
+
+def _same(path, other) -> bool:
+    return ntpath.normcase(ntpath.normpath(path or "")) == ntpath.normcase(ntpath.normpath(other or ""))

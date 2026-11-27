@@ -137,16 +137,16 @@ def _cleanup_path(path: str, contents_only: bool):
             kernel.CloseHandle(handle)
 
 
-def delete_permanently(path: str, contents_only: bool = False) -> int:
+def delete_permanently(path: str, contents_only: bool = False, rejected: list | None = None) -> int:
     """Validate and hold the target's directory path before permanent cleanup."""
     absolute = os.path.abspath(path)
     if not os.path.isabs(path) or '\0' in path or not os.path.splitdrive(absolute)[1].strip('\\/'):
         raise ValueError('Refusing to delete a drive root, relative path, or invalid path.')
     with _cleanup_path(absolute, contents_only):
-        return _delete_permanently(absolute, contents_only)
+        return _delete_permanently(absolute, contents_only, rejected)
 
 
-def _delete_permanently(path: str, contents_only: bool = False) -> int:
+def _delete_permanently(path: str, contents_only: bool = False, rejected: list | None = None) -> int:
     """Delete without the Recycle Bin; return how many items could not be removed.
 
     Files in use are skipped. Symlinks and junctions are removed, never followed.
@@ -156,12 +156,17 @@ def _delete_permanently(path: str, contents_only: bool = False) -> int:
         raise ValueError("Refusing to delete a drive root or relative path.")
     failures: list[str] = []
 
-    def retry_writable(func, failed: str, _error: object) -> None:
+    def note(target: str, exc: OSError | None) -> None:
+        failures.append(target)
+        if rejected is not None:
+            rejected.append((target, getattr(exc, "winerror", None) if exc is not None else None))
+
+    def retry_writable(func, failed: str, error: object) -> None:
         try:
             os.chmod(failed, stat.S_IWRITE)
             func(failed)
-        except OSError:
-            failures.append(failed)
+        except OSError as exc:
+            note(failed, exc if error is None else exc)
 
     handler = {"onexc": retry_writable} if sys.version_info >= (3, 12) else {"onerror": retry_writable}
     targets = [entry.path for entry in os.scandir(absolute)] if contents_only else [absolute]
@@ -182,8 +187,8 @@ def _delete_permanently(path: str, contents_only: bool = False) -> int:
                 retry_writable(os.unlink, target, None)
         except FileNotFoundError:
             continue
-        except OSError:
-            failures.append(target)
+        except OSError as exc:
+            note(target, exc)
     return len(failures)
 
 

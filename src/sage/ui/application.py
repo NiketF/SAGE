@@ -26,6 +26,7 @@ from ..services.local_ai import OllamaClient
 from ..services.conversation import DriveAssistant as ConversationAssistant
 from ..services.scanner import analyze_sizes, scan_ntfs
 from ..services.scan_timing import write_ai_timings, write_scan_timings
+from ..services.suggestions import suggest, warm
 from .assistant_panel import AssistantPanel
 from .styles import ACCENT, SURFACE, TEXT, TEXT_SECONDARY, configure_styles
 from .tree_panel import TreePanel
@@ -391,6 +392,7 @@ class SageController:
         self._size_started_at = time.monotonic()
         self._changes_banner.grid_remove()
         self._result = result
+        warm(result)
         self._assistant.set_result(result)
         if self._assistant_busy:
             self._assistant_request_id += 1
@@ -566,6 +568,14 @@ class SageController:
             facts.append(f'Scan fact · {drive}: {result.size_errors:,} file sizes could not be measured.')
         return tuple(facts)
 
+
+    def _path_suggestions(self, text, cursor):
+        result = self._result
+        if result is None:
+            return None, []
+        changes = getattr(self.tree_panel, "changes", None)
+        removed = changes.is_removed if changes is not None else None
+        return suggest(result, text, cursor, removed=removed)
 
     def _cancel_answer(self):
         if not self._assistant_busy:return
@@ -853,7 +863,17 @@ class SageController:
         if self.tree_panel.changes.affected(suggestion.path):
             self._messages.showinfo(APP_NAME, "This cleanup item has changed. Refresh before using this old suggestion.")
             return
-        if suggestion.action.startswith("uninstall:"):
+        if suggestion.action == "delete_allowed":
+            current = self._conversation.confirm_removable(suggestion.path)
+            if current is None:
+                self._messages.showinfo(
+                    APP_NAME,
+                    "Windows did not allow deleting this item, or it is no longer a registered installation. "
+                    "A refusal is stored in the sensitive-item database.",
+                )
+                return
+            suggestion = current
+        elif suggestion.action.startswith("uninstall:"):
             current=self._conversation.uninstall_suggestions([suggestion.path])
             if not any(item.path==suggestion.path and item.action==suggestion.action for item in current):
                 self._messages.showinfo(APP_NAME,"This uninstall suggestion could not be verified again. Ask SAGE for current application evidence.")
@@ -871,7 +891,9 @@ class SageController:
                 except Exception as exc:
                     self._messages.showerror(APP_NAME, f"Could not launch uninstaller:\n{exc}")
             return
-        if not any(s.path == suggestion.path for s in self._conversation.cleanup_suggestions()):
+        if suggestion.action != "delete_allowed" and not any(
+            s.path == suggestion.path for s in self._conversation.cleanup_suggestions()
+        ):
             self._messages.showinfo(APP_NAME, "That item is not in the current scan's cleanup list. Scan again for fresh suggestions.")
             return
         size = format_bytes(suggestion.allocated)
@@ -884,15 +906,18 @@ class SageController:
                 "This skips the Recycle Bin and cannot be undone. Files in use are skipped."
             )
 
+        rejected: list[tuple[str, int | None]] = []
+
         def operation() -> bool:
             if suggestion.action == "empty_recycle_bin":
                 empty_recycle_bin(result.volume.drive)
                 return True
-            return delete_permanently(suggestion.path, suggestion.contents_only) == 0
+            return delete_permanently(suggestion.path, suggestion.contents_only, rejected) == 0
 
         if self._messages.askyesno("Delete permanently", prompt, icon="warning", parent=self):
             self._run_file_operation("permanent delete", [suggestion.path], operation=operation,
-                                     contents_only=suggestion.contents_only or suggestion.action == "empty_recycle_bin")
+                                     contents_only=suggestion.contents_only or suggestion.action == "empty_recycle_bin",
+                                     rejected=rejected)
 
 
     def _run_file_operation(
@@ -902,6 +927,7 @@ class SageController:
         destination: str | None = None,
         operation: Callable[[], bool] | None = None,
         contents_only: bool = False,
+        rejected: list | None = None,
     ) -> None:
         if self._file_operation_running or not paths:
             return
@@ -952,6 +978,12 @@ class SageController:
                 completed = operation() if operation else shell_file_operation(action, paths, destination, owner_hwnd)
             except Exception as exc:
                 error = exc
+            if rejected:
+                try:
+                    from ..services.sensitive_store import SensitiveStore
+                    SensitiveStore().record_rejections(rejected)
+                except OSError:
+                    pass
             after = observe_paths(targets) if deletion else {}
             self._events.put(("operation_done", generation, action, completed, requires_rescan,
                               before, after, paths if contents_only else [], error))
@@ -1217,7 +1249,7 @@ class SageApplication(SageController, tk.Tk):
         self._changes_var = tk.StringVar()
         ttk.Label(self._changes_banner, textvariable=self._changes_var, wraplength=650).pack(side="left", fill="x", expand=True)
         ttk.Button(self._changes_banner, text="Refresh analysis", command=self._start_scan).pack(side="right")
-        self.assistant_panel = AssistantPanel(right, self._answer, on_cancel=self._cancel_answer)
+        self.assistant_panel = AssistantPanel(right, self._answer, on_cancel=self._cancel_answer, suggest=self._path_suggestions)
         self.assistant_panel.pack(fill="both", expand=True)
 
         self.status_var = tk.StringVar(value="Ready")

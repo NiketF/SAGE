@@ -8,6 +8,7 @@ from collections.abc import Callable
 from tkinter import ttk
 
 from ..services.evidence import format_bytes
+from ..services.suggestions import apply_suggestion
 from .floating_button import FloatingAskButton
 from .markdown import markdown_spans
 from .styles import (
@@ -29,10 +30,11 @@ _DOTS_FRAMES = ("\u2009\u2009\u2009", "\u00b7\u2009\u2009", "\u00b7\u00b7\u2009"
 
 
 class AssistantPanel(ttk.Frame):
-    def __init__(self, parent: tk.Misc, on_question: Callable[[str, str], str | None], *, on_cancel=None) -> None:
+    def __init__(self, parent: tk.Misc, on_question: Callable[[str, str], str | None], *, on_cancel=None, suggest=None) -> None:
         super().__init__(parent, style="Surface.TFrame")
         self.on_question = on_question
         self.on_cancel=on_cancel
+        self._suggest = suggest
         self.request_workflow="auto"
         self._workflow_override=None
         self._busy = False
@@ -215,6 +217,24 @@ class AssistantPanel(ttk.Frame):
         self.question.bind("<Shift-KP_Enter>", self._newline)
         self.question.bind("<Control-Return>", self._submit)
         self.question.bind("<Button-3>", self._show_prompt_menu)
+        self._suggestion_fragment = None
+        self._suggestion_paths: list[str] = []
+        self._suggestion_armed = False
+        self._suggestion_text = None
+        self._suggestion_job = None
+        self._suggestion_popup = None
+        self._left_ctrl = False
+        self._ctrl_completion = False
+        if suggest is not None:
+            self.question.bind("<KeyPress>", self._suggestion_key, add="+")
+            self.question.bind("<KeyRelease-Control_L>", self._left_ctrl_up, add="+")
+            self.question.bind("<KeyRelease>", self._schedule_suggestions, add="+")
+            self.question.bind("<Down>", self._move_suggestion)
+            self.question.bind("<Up>", self._move_suggestion)
+            self.question.bind("<Escape>", self._escape_suggestions)
+            self.question.bind("<Tab>", self._accept_armed_suggestion)
+            self.question.bind("<FocusOut>", self._hide_suggestions_later, add="+")
+            self.bind("<Destroy>", self._destroy_suggestions, add="+")
 
         btn_frame = ttk.Frame(composer, style="Surface.TFrame")
         btn_frame.grid(row=0, column=1, sticky="ns")
@@ -225,7 +245,7 @@ class AssistantPanel(ttk.Frame):
         self.stop_button=ttk.Button(btn_frame,text="Stop",width=6,state="disabled",command=lambda:self.on_cancel() if self.on_cancel else None)
         self.stop_button.grid(row=1,column=0,sticky="ew",pady=(6,0))
 
-        ttk.Label(composer, text="Enter to send   ·   Shift+Enter for a new line", style="Hint.TLabel").grid(
+        ttk.Label(composer, text="Enter to send   ·   Shift+Enter for a new line   ·   Hold Left Ctrl for suggestions", style="Hint.TLabel").grid(
             row=1, column=0, sticky="w", pady=(3, 0)
         )
 
@@ -560,7 +580,174 @@ class AssistantPanel(ttk.Frame):
         self.question.insert("insert", "\n")
         return "break"
 
+    def _left_ctrl_up(self, _event=None):
+        self._left_ctrl = False
+
+    def _suggestion_key(self, event):
+        if event.keysym == "Control_L":
+            self._left_ctrl = True
+            return None
+        if not self._left_ctrl:
+            if event.char and event.char.isprintable() or event.keysym in {"BackSpace", "Delete"}:
+                self._ctrl_completion = False
+                self._close_suggestions()
+            return None
+        if event.keysym in {"BackSpace", "Delete"}:
+            self._ctrl_completion = True
+            return None
+        plain = self._completion_char(event)
+        if plain is None:
+            return None
+        self._ctrl_completion = True
+        self.question.insert("insert", plain)
+        self._schedule_suggestions()
+        return "break"
+
+    @staticmethod
+    def _completion_char(event):
+        symbol = event.keysym
+        if len(symbol) == 1 and (symbol.isalnum() or symbol in "._-"):
+            return symbol
+        if event.char and event.char.isprintable() and ord(event.char) >= 32:
+            return event.char
+        return {
+            "space": " ", "backslash": "\\", "slash": "/", "period": ".",
+            "minus": "-", "underscore": "_", "colon": ":", "semicolon": ";",
+        }.get(symbol)
+
+    def _schedule_suggestions(self, _event=None):
+        if not self._ctrl_completion:
+            return
+        text = self.question.get("1.0", "end-1c")
+        if text == self._suggestion_text:
+            return
+        self._suggestion_text = text
+        self._suggestion_armed = False
+        if self._suggestion_job is not None:
+            self.after_cancel(self._suggestion_job)
+        self._suggestion_job = self.after(40, self._refresh_suggestions)
+
+    def _refresh_suggestions(self):
+        self._suggestion_job = None
+        if not self.winfo_exists():
+            return
+        if not self._ctrl_completion or self._suggest is None or self._busy:
+            self._close_suggestions()
+            return
+        cursor = len(self.question.get("1.0", "insert"))
+        fragment, rows = self._suggest(self.question.get("1.0", "end-1c"), cursor)
+        self._suggestion_fragment = fragment
+        self._suggestion_paths = [row.path for row in rows]
+        if not self._suggestion_paths:
+            self._close_suggestions()
+            return
+        popup = self._suggestion_popup
+        if popup is None or not popup.winfo_exists():
+            popup = tk.Toplevel(self)
+            popup.wm_overrideredirect(True)
+            popup.transient(self.winfo_toplevel())
+            listing = tk.Listbox(popup, activestyle="dotbox", exportselection=False, height=min(8, len(rows)), font=FONT_CODE)
+            listing.pack(fill="both", expand=True)
+            listing.bind("<ButtonRelease-1>", self._accept_clicked_suggestion)
+            popup._listing = listing
+            self._suggestion_popup = popup
+        listing = popup._listing
+        listing.delete(0, "end")
+        for path in self._suggestion_paths:
+            listing.insert("end", path)
+        listing.configure(height=min(8, len(self._suggestion_paths)))
+        listing.selection_clear(0, "end")
+        bbox = self.question.bbox("insert")
+        x = self.question.winfo_rootx()
+        y = self.question.winfo_rooty() + (bbox[1] + bbox[3] if bbox else self.question.winfo_height())
+        popup.geometry(f"{max(self.question.winfo_width(), 420)}x{min(8, len(self._suggestion_paths)) * 22 + 4}+{x}+{y}")
+        popup.deiconify()
+        popup.lift()
+
+    def _close_suggestions(self):
+        self._suggestion_armed = False
+        popup = self._suggestion_popup
+        if popup is not None and popup.winfo_exists():
+            popup.withdraw()
+
+    def _hide_suggestions_later(self, _event=None):
+        popup = self._suggestion_popup
+        if popup is not None and popup.winfo_exists() and popup.winfo_viewable():
+            self.after(160, self._close_suggestions)
+
+    def _escape_suggestions(self, _event=None):
+        popup = self._suggestion_popup
+        if popup is not None and popup.winfo_exists() and popup.winfo_viewable():
+            self._close_suggestions()
+            return "break"
+        return None
+
+    def _destroy_suggestions(self, event):
+        if event.widget is not self:
+            return
+        popup = self._suggestion_popup
+        if popup is not None and popup.winfo_exists():
+            popup.destroy()
+
+    def _move_suggestion(self, event):
+        popup = self._suggestion_popup
+        if popup is None or not popup.winfo_viewable() or not self._suggestion_paths:
+            return None
+        listing = popup._listing
+        current = listing.curselection()
+        row = current[0] if current and self._suggestion_armed else -1
+        if event.keysym == "Down":
+            row = 0 if row < 0 else min(len(self._suggestion_paths) - 1, row + 1)
+        else:
+            row = len(self._suggestion_paths) - 1 if row < 0 else max(0, row - 1)
+        self._suggestion_armed = True
+        listing.selection_clear(0, "end")
+        listing.selection_set(row)
+        listing.activate(row)
+        listing.see(row)
+        return "break"
+
+    def _accept_armed_suggestion(self, _event=None):
+        if not self._suggestion_armed:
+            return None
+        popup = self._suggestion_popup
+        if popup is None or not popup.winfo_viewable():
+            return None
+        selected = popup._listing.curselection()
+        if not selected:
+            return None
+        self._insert_suggestion(selected[0])
+        return "break"
+
+    def _accept_clicked_suggestion(self, _event=None):
+        popup = self._suggestion_popup
+        if popup is None:
+            return
+        selected = popup._listing.curselection()
+        if selected:
+            self._insert_suggestion(selected[0])
+
+    def _insert_suggestion(self, index):
+        fragment = self._suggestion_fragment
+        if fragment is None or not 0 <= index < len(self._suggestion_paths):
+            return
+        text = self.question.get("1.0", "end-1c")
+        updated, position = apply_suggestion(text, fragment, self._suggestion_paths[index])
+        self._suggestion_text = updated
+        self.question.delete("1.0", "end")
+        self.question.insert("1.0", updated)
+        self.question.mark_set("insert", f"1.0+{position}c")
+        self._close_suggestions()
+        self.question.focus_set()
+
     def _submit(self, _event: object = None) -> str | None:
+        if self._suggestion_armed and self._suggestion_paths:
+            popup = self._suggestion_popup
+            selected = popup._listing.curselection() if popup is not None and popup.winfo_exists() else ()
+            if selected:
+                self._insert_suggestion(selected[0])
+                return "break"
+        self._close_suggestions()
         question = self.question.get("1.0", "end-1c").strip()
         if not question or self._busy:
             return "break"

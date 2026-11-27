@@ -18,6 +18,7 @@ from .tool_registry import ToolRegistry, FACT_FIELDS
 from .action_policy import policy_for
 from .cleanup import CleanupSuggestion
 from .evidence import format_bytes
+from .removal_inventory import confirm_removable as recheck_removable, inventory_report, removal_area_path, requests_removal_inventory
 from .semantic_search import SemanticIndex
 
 @lru_cache(maxsize=1)
@@ -455,6 +456,24 @@ class DriveAssistant:
     def cleanup_suggestions(self):
         return self.tools.cleanup_suggestions()
 
+    def _sensitive_store(self):
+        store = getattr(self, '_sensitive', None)
+        if store is None:
+            from .sensitive_store import SensitiveStore
+            store = self._sensitive = SensitiveStore()
+        return store
+
+    def _removal_report(self, area):
+        report = inventory_report(self.evidence, area, self._sensitive_store(), changes=self.tools.scan_changes)
+        self.last_suggestions = report.suggestions
+        self.remember_suggestions(report.suggestions)
+        return report.text
+
+    def confirm_removable(self, path):
+        if not self.evidence:
+            return None
+        return recheck_removable(self.evidence, path, self._sensitive_store())
+
     def remember_suggestions(self,suggestions):
         self.listed=[{'path':s.path} for s in suggestions]
 
@@ -520,6 +539,41 @@ class DriveAssistant:
         return [item['path'] for item in matches if item.get('kind') in {'folder','drive'}
                 and not item.get('is_reparse_point')
                 and not (changes and changes.is_removed(item['path']))]
+
+    def _accept_choice(self, plan, path, question):
+        """Record one disambiguation. A removal question returns the folder to inventory."""
+        target=self._choice_target
+        if target=='scope':
+            previous=plan.get('scope')
+            subject=plan.get('subject')
+            tokens={ntpath.basename(str(path).rstrip('\\/')).casefold()}
+            if isinstance(previous,str):tokens.add(previous.strip().casefold())
+            same=isinstance(subject,str) and not ntpath.isabs(subject) and subject.strip().casefold() in tokens
+            if same:plan['subject']=None
+            plan['scope']=path
+            if requests_removal_inventory(question) and not plan.get('subject'):return path
+            return None
+        plan[target]=path
+        if target=='subject' and requests_removal_inventory(question):return path
+        return None
+
+    def _direct_removal_plan(self, question):
+        """Use one verified path already written in a removal question."""
+        if not self.evidence:return None
+        area=removal_area_path(question, LegacyAssistant._paths_in(self, question))
+        if not area:return None
+        located=self.evidence.inspect(area)
+        changes=self.tools.scan_changes
+        if 'error' in located or located.get('kind') not in {'folder','drive','file'}:return None
+        if located.get('is_reparse_point'):return None
+        if changes and changes.is_removed(located['path']):return None
+        folder=located.get('kind') in {'folder','drive'}
+        plan={'intent':'assessment','response_kind':'advice','subject':None if folder else located['path'],
+              'scope':located['path'] if folder else None,
+              'scope_kind':'drive' if located.get('kind')=='drive' else ('folder' if located.get('kind')=='folder' else None),
+              'lookup':None,'args':{},'operation':'new','result_number':None,'investigate':False}
+        self._interpretation_plan=plan
+        return plan
 
     def ask(self, question, selected_paths=(), *, workflow="auto", **callbacks):
         """Chat has priority over background embedding batches."""
@@ -1155,6 +1209,7 @@ class DriveAssistant:
         chosen_path=None
         resumed_plan=None
         invalid_choice=False
+        pinned_area=None
         if self._subject_choice:
             original_question, choices=self._subject_choice
             choice=question.strip().strip('`"')
@@ -1170,8 +1225,9 @@ class DriveAssistant:
                     resumed_plan=dict(self._pending_plan) if self._pending_plan else {
                         'response_kind':'overview','intent':'assessment','scope':None,'subject':None,
                         'lookup':None,'args':{},'operation':'new','result_number':None}
-                    resumed_plan[self._choice_target]=chosen_path
+                    pinned_area=self._accept_choice(resumed_plan, chosen_path, question)
                     if self._choice_target=='scope':chosen_path=None
+                    self._subject_choice=None
                 else:
                     invalid_choice=True
             else:
@@ -1181,8 +1237,9 @@ class DriveAssistant:
             correction=question.strip().strip('`"')
             if ntpath.isabs(correction) and self.evidence and 'error' not in self.evidence.inspect(correction):
                 question=self._pending_subject
-                resumed_plan={**self._pending_plan,self._choice_target:correction}
-                chosen_path=correction if self._choice_target=='subject' else None
+                resumed_plan=dict(self._pending_plan)
+                pinned_area=self._accept_choice(resumed_plan, correction, question)
+                chosen_path=None if self._choice_target=='scope' else correction
 
         if _interpret and not self.evidence and _workflow=='auto':
             try:
@@ -1252,7 +1309,7 @@ class DriveAssistant:
                 self.active_target=None
                 self.reply_actions=[]
                 return self._finish(submitted_question,'',started,None)
-            if self.last_timings.get('status') in {'model_answer','verified_fact'}:
+            if self.last_timings.get('status') in {'model_answer','verified_fact','removal_inventory'}:
                 self.scope=scope
                 self._pending_subject=None
                 self._pending_plan=None
@@ -1292,6 +1349,9 @@ class DriveAssistant:
                 self.last_timings.setdefault('first_display_seconds',round(time.monotonic()-started,3))
 
         def clarify_subject(rows, *, approximate=False, target="subject"):
+            rows=sorted(rows, key=lambda row: (
+                0 if row.get('kind') in {'folder','drive'} else 1,
+                str(row.get('path','')).count('\\'), len(str(row.get('path',''))), str(row.get('path','')).casefold()))
             self.focus=previous_focus
             self.tools.focus=list(previous_focus)
             self.last_timings['status']='subject_clarification'
@@ -1318,6 +1378,14 @@ class DriveAssistant:
             return finish('That item was removed after the scan. Choose another number or scan again.')
         if chosen_path:
             self._subject_choice=None
+        if pinned_area and self.evidence and requests_removal_inventory(question):
+            if not (changes and changes.is_removed(pinned_area)):
+                inspected=self.evidence.inspect(pinned_area)
+                if 'error' not in inspected:
+                    if on_status:on_status('Checking what Windows will allow to delete…')
+                    scope=pinned_area
+                    self.last_timings['status']='removal_inventory'
+                    return finish(self._removal_report(pinned_area))
         def timed_lookup(name, args, *, search_totals=None):
             lookup_started=time.monotonic()
             try:
@@ -1346,6 +1414,8 @@ class DriveAssistant:
             return finish(f'Largest items in `{area}` by measured disk space.\n\n{lines}')
         self.unresolved_paths=[]
         plan=resumed_plan
+        if plan is None and _interpret and self.evidence and not chosen_path:
+            plan=self._direct_removal_plan(question)
         explicit=LegacyAssistant._paths_in(self,question)
         references=([chosen_path] if chosen_path else explicit) or (LegacyAssistant._paths_in(self,quoted) if quoted else [])
         literal_name=None
@@ -1479,6 +1549,16 @@ class DriveAssistant:
                         return finish(f'No verified match for `{name}` in the current scan. Check the name or give its full path.')
                     chosen_path=matches[0]['path']
                     references=[chosen_path]
+                if requests_removal_inventory(question):
+                    area = chosen_path or (scope if requested_scope else None)
+                    if not area and len(references) == 1:
+                        area = references[0]
+                    if area:
+                        if on_status:
+                            on_status('Checking what Windows will allow to delete…')
+                        scope = area
+                        self.last_timings['status'] = 'removal_inventory'
+                        return finish(self._removal_report(area))
                 lookup=plan['lookup']
                 if lookup in {'search_files','search_content','semantic_search'} and plan['intent']=='fact':
                     references=[]
