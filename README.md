@@ -179,6 +179,8 @@ The diagram summarizes the evidence flow. For natural-language requests, the ass
 
 Relevant code: [MFT reader](src/sage/platform/windows/mft.py), [C parser](src/sage/platform/windows/_mft_fast.c), [hierarchy](src/sage/services/hierarchy.py), [conversation](src/sage/services/conversation.py), [tool validation](src/sage/services/tool_registry.py), and [cleanup rules](src/sage/services/cleanup.py).
 
+The engineering reference, including the full change timeline, is [docs/TECHNICAL.md](docs/TECHNICAL.md).
+
 </details>
 
 <details>
