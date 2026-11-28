@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import urllib.request
 
@@ -20,11 +21,32 @@ class ContextBudget:
     def __init__(self, endpoint, model):
         self.endpoint=endpoint.rsplit('/',1)[0];self.model=model
         self.tokenizer=None;self.reason='Not prepared';self.system='';self.lock=threading.Lock()
-        self.model_blocks = None
+        self._cache_worker = None
+
+    @staticmethod
+    def _cache_asset(asset):
+        try:
+            with urllib.request.urlopen(ASSET_URL, timeout=25) as response:
+                raw = response.read(32 * 1024 * 1024 + 1)
+            if len(raw) > 32 * 1024 * 1024:
+                return
+            json.loads(raw)
+            asset.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=asset.parent, delete=False) as pending:
+                path = Path(pending.name)
+                try:
+                    pending.write(raw)
+                    pending.close()
+                    path.replace(asset)
+                finally:
+                    path.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            return
 
     def prepare(self):
         with self.lock:
             if self.tokenizer is not None:return True
+            if self._cache_worker is not None:return False
             try:
                 if self.model!='qwen3.5:4b':raise ValueError('No verified tokenizer profile for this model')
                 try:from tokenizers import Tokenizer
@@ -32,26 +54,22 @@ class ContextBudget:
                     local=Path(__file__).resolve().parents[3]/'.deps'
                     if not (local/'tokenizers/__init__.py').is_file():raise
                     sys.path.insert(0,str(local));from tokenizers import Tokenizer
+                asset = (Path(os.environ.get('LOCALAPPDATA') or Path.home())
+                         / 'SAGE' / 'tokenizers' / 'qwen35-4b-851bf6e.json')
+                if not asset.is_file():
+                    # Keep the 8K fallback this session, avoiding a mid-session runner reload.
+                    self._cache_worker = threading.Thread(target=self._cache_asset, args=(asset,),
+                                                          daemon=True, name='sage-tokenizer-cache')
+                    self._cache_worker.start()
+                    self.reason = 'Tokenizer cache missing; preparing it for a future launch'
+                    return False
                 opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 request=urllib.request.Request(self.endpoint+'/show',data=json.dumps({'model':self.model,'verbose':True}).encode(),headers={'Content-Type':'application/json'})
                 with opener.open(request,timeout=10) as response:metadata=json.load(response)
                 info=metadata.get('model_info',{})
-                blocks = info.get(str(info.get('general.architecture')) + '.block_count')
-                if type(blocks) is int and blocks > 0:
-                    self.model_blocks = blocks
                 if info.get('tokenizer.ggml.pre')!='qwen35' or metadata.get('template','').strip()!='{{ .Prompt }}':
                     raise ValueError('Chat tokenizer/template profile is not verified')
                 vocab=info.get('tokenizer.ggml.tokens',[])
-                cache=Path(os.environ.get('LOCALAPPDATA') or Path.home())/'SAGE'/'tokenizers'
-                cache.mkdir(parents=True,exist_ok=True)
-                asset=cache/'qwen35-4b-851bf6e.json'
-                if not asset.exists():
-                    # Public tokenizer data only; no questions or scan data leave
-                    # the machine. Model weights and embedding model are unchanged.
-                    with urllib.request.urlopen(ASSET_URL,timeout=25) as response:raw=response.read(32*1024*1024+1)
-                    if len(raw)>32*1024*1024:raise ValueError('Tokenizer asset is too large')
-                    json.loads(raw)
-                    pending=asset.with_suffix('.tmp');pending.write_bytes(raw);pending.replace(asset)
                 data=json.loads(asset.read_text(encoding='utf-8'))
                 model=data.get('model',{})
                 if model.get('type')!='BPE':raise ValueError('Unexpected tokenizer model')

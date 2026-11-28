@@ -11,7 +11,9 @@ import re
 from dataclasses import dataclass
 
 from ..models import ScanResult
+from ..platform.windows.delete_access import windows_system_path
 from .evidence import format_bytes
+from .driver_protection import contains_driver_files, driver_related
 import ntpath
 
 MIN_SUGGESTION_BYTES = 20 * 1024 * 1024
@@ -120,7 +122,7 @@ def _has_sibling(result: ScanResult, parent_frn: int, name: str) -> bool:
 
 
 def find_cleanup_suggestions(
-    result: ScanResult, limit: int = MAX_SUGGESTIONS, minimum: int = MIN_SUGGESTION_BYTES,
+    result: ScanResult, limit: int | None = MAX_SUGGESTIONS, minimum: int = MIN_SUGGESTION_BYTES,
     *, scope: str | None = None
 ) -> list[CleanupSuggestion]:
     """Return the largest rule-matched items, without nesting one inside another."""
@@ -151,7 +153,7 @@ def find_cleanup_suggestions(
                 break
             if relative is None:
                 path = result.path_for(record.frn)
-                if path is None:
+                if path is None or windows_system_path(path, include_ancestors=True):
                     break
                 if scope:
                     key = ntpath.normcase(ntpath.normpath(path))
@@ -161,6 +163,8 @@ def find_cleanup_suggestions(
                 relative = path[prefix:].casefold()
             if rule.pattern.search(relative):
                 if rule.sibling and not _has_sibling(result, record.parent_frn, rule.sibling):
+                    break
+                if driver_related(path, rule.title) or contains_driver_files(result, record.frn):
                     break
                 found.append(CleanupSuggestion(
                     path, rule.title, rule.reason, allocated, rule.contents_only, rule.action
@@ -173,7 +177,7 @@ def find_cleanup_suggestions(
         if any(key.startswith(other) or other.startswith(key) for other in (c.path.casefold() + "\\" for c in chosen)):
             continue
         chosen.append(suggestion)
-        if len(chosen) >= limit:
+        if limit is not None and len(chosen) >= limit:
             break
     return chosen
 

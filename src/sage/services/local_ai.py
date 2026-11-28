@@ -19,6 +19,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from ..models import ScanResult
+from ..platform.windows.delete_access import windows_system_path
 from .action_policy import policy_for
 from .cleanup import CleanupSuggestion, MIN_SUGGESTION_BYTES, cleanup_report, find_cleanup_suggestions
 from .evidence import EvidenceAssistant, format_bytes
@@ -42,11 +43,12 @@ def settings_links(reply: str) -> list[dict[str, str]]:
 
 MODEL_NAME = "qwen3.5:4b"
 OLLAMA_CHAT_URL = "http://127.0.0.1:11434/api/chat"
-OLLAMA_TIMEOUT_SECONDS = 30  # Connection/read inactivity, not healthy-stream duration.
-OLLAMA_RESPONSE_TIMEOUT_SECONDS = 120  # Safety ceiling; never a response-time target.
-OLLAMA_MODEL_LOAD_TIMEOUT_SECONDS = 90
-# Server startup, model metadata, and at most two placement attempts.
-OLLAMA_STARTUP_WAIT_SECONDS = 2 * OLLAMA_MODEL_LOAD_TIMEOUT_SECONDS + 10
+OLLAMA_TIMEOUT_SECONDS = 30  # Inactivity after generation starts.
+OLLAMA_WARM_FIRST_OUTPUT_SECONDS = 60
+OLLAMA_RESPONSE_TIMEOUT_SECONDS = 120  # Budget for starting the work of a reply.
+OLLAMA_MODEL_LOAD_TIMEOUT_SECONDS = 180
+# Server startup, cached tokenizer verification, and one placement attempt.
+OLLAMA_STARTUP_WAIT_SECONDS = OLLAMA_MODEL_LOAD_TIMEOUT_SECONDS + 20
 MODEL_TARGET_SECONDS = 15
 
 SYSTEM_INSTRUCTIONS = (
@@ -120,8 +122,9 @@ class OllamaClient:
     loading = threading.Event()
     _start_lock = threading.Lock()
     _server_process = None
-    _gpu_layers = {}
     _context_budgets = {}
+    _runtime_states: dict[str, str] = {}
+    _owned_residency: set[str] = set()
     _context_lock = threading.Lock()
     _warm_lock = threading.Lock()
     _warm_complete = threading.Event()
@@ -150,7 +153,7 @@ class OllamaClient:
     def _runtime_options(self,context_window=None):
         budget=self._context_budget()
         context_window=context_window or (self._preferred_context() if budget.tokenizer is not None else 8192)
-        return {'num_ctx':context_window,'num_batch':128,'num_gpu':self._gpu_layers.get(self.model,-1)}
+        return {'num_ctx':context_window,'num_batch':128,'num_gpu':-1}
 
     def __init__(self, model: str = MODEL_NAME, transport: Callable | None = None) -> None:
         self.model = model
@@ -172,15 +175,44 @@ class OllamaClient:
         if self._cancelled.is_set(): self.cancel()
 
     def ready(self):
-        return self.transport is not None or self.running_model() is not None
+        return self.runtime_state() == "Online"
+
+    def runtime_state(self):
+        if self.transport is not None:
+            return "Online"
+        if self.loading.is_set():
+            return "Loading"
+        online, running = self._model_status()
+        state = "Online" if running is not None else "Unloaded" if online else "Offline"
+        self._runtime_states[self.model] = state
+        return state
 
     def running_model(self):
+        return self._model_status()[1]
+
+    def _model_status(self):
         try:
-            opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open(OLLAMA_CHAT_URL.rsplit('/',1)[0]+'/ps',timeout=.25) as response:
-                data=json.loads(response.read(65536))
-            return next((model for model in data.get('models',[]) if model.get('name')==self.model),None)
-        except (OSError,ValueError,TypeError,AttributeError):return None
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(OLLAMA_CHAT_URL.rsplit('/', 1)[0]+'/ps', timeout=1) as response:
+                models = json.loads(response.read(65536))['models']
+            return True, next((model for model in models if model.get('name') == self.model), None)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            return False, None
+
+    def release_owned_model(self):
+        process = self._server_process
+        if self.model not in self._owned_residency and (process is None or process.poll() is not None):
+            return
+        self._owned_residency.discard(self.model)
+        request = urllib.request.Request(OLLAMA_CHAT_URL.rsplit('/', 1)[0]+'/generate',
+            data=json.dumps({'model': self.model, 'keep_alive': 0}).encode(),
+            headers={'Content-Type': 'application/json'})
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(request, timeout=1):
+                pass
+        except OSError:
+            pass
 
     @classmethod
     def _ensure_server(cls, timings=None):
@@ -229,12 +261,14 @@ class OllamaClient:
             raise RuntimeError('The installed Ollama runtime did not become available. Check its startup before asking again.')
 
     @staticmethod
-    def _request(payload: dict, on_token: Callable[[str], None] | None = None, *, timeout_seconds: float | None = None, on_connection=None) -> dict:
+    def _request(payload: dict, on_token: Callable[[str], None] | None = None, *, timeout_seconds: float | None = None, on_connection=None, first_output_wait=None) -> dict:
         budget = timeout_seconds if timeout_seconds is not None else OLLAMA_RESPONSE_TIMEOUT_SECONDS
         if budget <= 0:
             raise RuntimeError("The response time limit was reached.")
         deadline = time.monotonic() + budget
         expired = threading.Event()
+        first_wait = min(first_output_wait or OLLAMA_TIMEOUT_SECONDS, budget)
+        receiving = False
         request = urllib.request.Request(
             OLLAMA_CHAT_URL,
             data=json.dumps(payload).encode("utf-8"),
@@ -243,7 +277,7 @@ class OllamaClient:
         )
         try:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open(request, timeout=min(OLLAMA_TIMEOUT_SECONDS, budget)) as response:
+            with opener.open(request, timeout=first_wait) as response:
                 connection = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
                 if on_connection: on_connection(connection)
                 def cancel():
@@ -259,7 +293,7 @@ class OllamaClient:
                 pieces: list[str] = []
                 tool_calls = []
                 for line in response:
-                    if expired.is_set() or time.monotonic() >= deadline:
+                    if not receiving and (expired.is_set() or time.monotonic() >= deadline):
                         raise TimeoutError()
                     if not line.strip():
                         continue
@@ -275,6 +309,13 @@ class OllamaClient:
                         raise RuntimeError("Local model requested an unavailable tool.")
                     tool_calls.extend(message.get("tool_calls") or [])
                     content = message.get("content") or ""
+                    if not receiving and (content or tool_calls or message.get("thinking")):
+                        timer.cancel()
+                        if expired.is_set():
+                            raise TimeoutError()
+                        receiving = True
+                        if connection is not None:
+                            connection.settimeout(OLLAMA_TIMEOUT_SECONDS)
                     if not isinstance(content,str):
                         raise RuntimeError('Local model returned invalid text.')
                     if content:
@@ -286,12 +327,12 @@ class OllamaClient:
                         if tool_calls:
                             chunk["message"]["tool_calls"] = tool_calls
                         return chunk
-                if expired.is_set() or time.monotonic() >= deadline:
+                if not receiving and (expired.is_set() or time.monotonic() >= deadline):
                     raise TimeoutError()
                 raise RuntimeError("Local Ollama ended its response before completion.")
         except TimeoutError as exc:
-            reason = ("The local AI response time limit was reached." if expired.is_set() or time.monotonic() >= deadline
-                      else f"Local Ollama stopped responding for {min(OLLAMA_TIMEOUT_SECONDS, budget):g} seconds.")
+            reason = ("The local AI response time limit was reached." if not receiving and (expired.is_set() or time.monotonic() >= deadline)
+                      else f"Local Ollama stopped responding for {OLLAMA_TIMEOUT_SECONDS if receiving else first_wait:g} seconds.")
             raise RuntimeError(reason) from exc
         except (OSError, ValueError, urllib.error.URLError) as exc:
             if expired.is_set() or time.monotonic() >= deadline:
@@ -310,17 +351,41 @@ class OllamaClient:
             "messages": messages,
             "stream": True,
             "think": think,
-            "keep_alive": "30m",
+            "keep_alive": -1,
             "options": {**self._runtime_options(context_window), "temperature": 0, "num_predict": output_tokens},
         }
         if tools:
             payload["tools"] = tools
         if response_format is not None:payload['format']=response_format
+        self.last_metrics = {}
+        started = time.monotonic()
+        first_output = None
+        def receive(piece):
+            nonlocal first_output
+            if first_output is None:
+                first_output = time.monotonic() - started
+            if on_token:
+                on_token(piece)
         try:
-            response = self.transport(payload) if self.transport else self._request(payload, on_token, timeout_seconds=timeout_seconds,on_connection=self._bind_socket)
+            if self.transport:
+                response = self.transport(payload)
+            else:
+                state = self._runtime_states.get(self.model)
+                if state == "Offline":
+                    self._ensure_server()
+                first_wait = (OLLAMA_WARM_FIRST_OUTPUT_SECONDS if state == "Online" else
+                              OLLAMA_MODEL_LOAD_TIMEOUT_SECONDS if state in {"Unloaded", "Offline"} else None)
+                response = self._request(payload, receive, timeout_seconds=timeout_seconds,
+                                         on_connection=self._bind_socket, first_output_wait=first_wait)
+                self._runtime_states[self.model] = "Online"
+                if state in {"Unloaded", "Offline"}:
+                    self._owned_residency.add(self.model)
         finally:
             self._active_socket=None
         self.last_metrics = {key: response[key] for key in ("load_duration", "prompt_eval_duration", "eval_duration", "prompt_eval_count", "eval_count", "done_reason") if key in response}
+        self.last_metrics['request_seconds'] = round(time.monotonic() - started, 3)
+        if first_output is not None:
+            self.last_metrics['first_output_seconds'] = round(first_output, 3)
         self.last_metrics.update(context_metrics)
         self.last_metrics['context_profile_tokens']=context_window
         if self.last_metrics.get('prompt_eval_count',0)>context_metrics.get('context_input_bound',float('inf')):
@@ -344,7 +409,7 @@ class OllamaClient:
             return
         self._warm_complete.clear()
         self.loading.set()
-        payload={"model":self.model,"stream":False,"keep_alive":"30m"}
+        payload={"model":self.model,"stream":False,"keep_alive":-1}
         if messages:
             payload.update(messages=messages,tools=tools or [],think=False)
         try:
@@ -356,55 +421,43 @@ class OllamaClient:
             opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
             budget = self._context_budget()
             if self.transport is None:
+                context_started = time.monotonic()
                 budget.prepare()
+                timings['context_guard_seconds'] = round(time.monotonic() - context_started, 3)
                 timings['context_guard_ready'] = budget.tokenizer is not None
                 timings['context_guard_reason'] = budget.reason
                 timings['preferred_context_tokens'] = self._runtime_options()['num_ctx']
             running = self.running_model()
             resident = self.transport is not None or running is not None
             timings['already_resident'] = resident
-            if resident:
-                # Let Ollama reuse compatible resident GPU placement.
-                self._gpu_layers[self.model] = -1
-                if not messages and running and running.get('context_length') == self._runtime_options()['num_ctx']:
-                    timings['resident_context_reused'] = True
-                    return
-            elif self.model not in self._gpu_layers:
-                blocks = budget.model_blocks
-                if blocks is None:
-                    try:
-                        request = urllib.request.Request(OLLAMA_CHAT_URL.rsplit('/', 1)[0] + '/show',
-                            data=json.dumps({'model': self.model}).encode(), headers={'Content-Type': 'application/json'})
-                        with opener.open(request, timeout=2) as response:
-                            info = json.load(response).get('model_info', {})
-                        blocks = info.get(str(info.get('general.architecture')) + '.block_count')
-                    except (OSError, ValueError, AttributeError):
-                        pass
-                if type(blocks) is int and blocks > 0:
-                    self._gpu_layers[self.model] = blocks + 2
-            preferred=self._gpu_layers.get(self.model,-1)
-            # ponytail: try full text-model placement once at startup, then let
-            # Ollama choose placement if the installed hardware cannot load it.
-            for layers in ((preferred,-1) if preferred!=-1 else (-1,)):
-                self._gpu_layers[self.model]=layers
-                payload['options']={**self._runtime_options(),'num_predict':1}
-                request=urllib.request.Request(OLLAMA_CHAT_URL if messages else OLLAMA_CHAT_URL.rsplit('/',1)[0]+'/generate',
-                    data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'})
-                attempt_started=time.monotonic()
-                attempt={'gpu_layers_requested':layers,'status':'failed'}
-                try:
-                    with opener.open(request,timeout=OLLAMA_MODEL_LOAD_TIMEOUT_SECONDS) as response:data=json.loads(response.read(65536))
-                    if not data.get('done') or data.get('error'):raise RuntimeError('Local model could not finish loading.')
-                    attempt['status']='complete'
-                    if type(data.get('load_duration')) is int:
-                        attempt['ollama_load_seconds']=round(data['load_duration']/1e9,3)
-                    break
-                except (OSError,ValueError,RuntimeError) as exc:
-                    attempt['error_type']=type(exc).__name__
-                    if layers==-1:raise
-                finally:
-                    attempt['request_seconds']=round(time.monotonic()-attempt_started,3)
-                    timings.setdefault('preload_attempts',[]).append(attempt)
+            if not messages and running and running.get('context_length') == self._runtime_options()['num_ctx']:
+                timings['resident_context_reused'] = True
+
+            # Empty /generate is Ollama's preload operation, as used by the CLI.
+            payload['options'] = self._runtime_options()
+            if messages:
+                payload['options']['num_predict'] = 1
+            endpoint = OLLAMA_CHAT_URL if messages else OLLAMA_CHAT_URL.rsplit('/', 1)[0] + '/generate'
+            request = urllib.request.Request(endpoint, data=json.dumps(payload).encode(),
+                                             headers={'Content-Type': 'application/json'})
+            attempt_started = time.monotonic()
+            attempt = {'gpu_layers_requested': -1, 'status': 'failed'}
+            try:
+                with opener.open(request, timeout=OLLAMA_MODEL_LOAD_TIMEOUT_SECONDS) as response:
+                    data = json.loads(response.read(65536))
+                if not data.get('done') or data.get('error'):
+                    raise RuntimeError('Local model could not finish loading.')
+                attempt['status'] = 'complete'
+                if not resident:
+                    self._owned_residency.add(self.model)
+                if type(data.get('load_duration')) is int:
+                    attempt['ollama_load_seconds'] = round(data['load_duration'] / 1e9, 3)
+            except (OSError, ValueError, RuntimeError) as exc:
+                attempt['error_type'] = type(exc).__name__
+                raise
+            finally:
+                attempt['request_seconds'] = round(time.monotonic() - attempt_started, 3)
+                timings.setdefault('preload_attempts', []).append(attempt)
         except (OSError, ValueError) as exc:
             raise RuntimeError("Local model is not ready. Scan facts remain available.") from exc
         finally:
@@ -1634,6 +1687,11 @@ class ConversationAssistant:
         if self.result is None:
             return finish("Scan a drive first so I can answer from its files and folders.")
         request = self._request(question)
+        if re.search(r"\b(?:delet(?:e|ed|ing)|remov(?:e|ed|ing)|uninstall|cleanup)\b", question, re.I):
+            paths = self._paths_in(quoted, quoted=True) if quoted else self._paths_in(question)
+            if any(windows_system_path(path) for path in paths or selected_paths):
+                return finish("Use Windows cleanup for the active Windows installation. "
+                              "Open Settings > System > Storage > Cleanup recommendations or Temporary files.")
         if self.result and re.fullmatch(rf"{self.result.volume.drive[0]}\s*:?", question.strip(), re.I):
             request["task"] = "cleanup"
         choice = None

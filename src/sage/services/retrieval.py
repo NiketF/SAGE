@@ -82,22 +82,41 @@ class ScanEvidence:
         self._role_cache: dict[str, tuple[float, dict]] = {}
         self._applications: tuple[float, list[dict]] | None = None
 
-    def _installed_applications(self) -> list[dict]:
+    def _installed_applications(self, *, full=False) -> list[dict]:
         """Cache local install records; an absent record never proves an app unused."""
         now = time.monotonic()
-        if self._applications and now - self._applications[0] < 60:
-            return self._applications[1]
+        cache = getattr(self, '_full_applications', None) if full else self._applications
+        if cache and now - cache[0] < 60:
+            return cache[1]
         from .profile import installed_apps
         apps=[]
-        for app in installed_apps(seconds=.04):
-            location=app.get('registered_location') or app.get('location')
+        for app in installed_apps(seconds=None if full else .04, include_managed=full):
+            location = app.get('registered_location')
+            verified = bool(location)
+            if full and not verified:
+                # Two distinct scanned binaries in the same folder can establish
+                # an install root when Windows omits InstallLocation.
+                icon = app.get('display_icon') or ''
+                command = re.match(r'^\s*(?:"([^"]+\.exe)"|(.+?\.exe)(?=\s|$))',
+                                   app.get('uninstall_string') or '', re.I)
+                remover = (command.group(1) or command.group(2)) if command else ''
+                if (ntpath.isabs(icon) and ntpath.isabs(remover) and icon.lower().endswith('.exe')
+                        and ntpath.normcase(icon) != ntpath.normcase(remover)
+                        and ntpath.normcase(ntpath.dirname(icon)) == ntpath.normcase(ntpath.dirname(remover))
+                        and all(self.inspect(p).get('kind') == 'file' for p in (icon, remover))):
+                    location = ntpath.dirname(icon)
+                    verified = True
+            location = location or app.get('location')
             if not isinstance(location,str) or not ntpath.isabs(location):continue
             parts=ntpath.normpath(location).rstrip('\\').split('\\')
             if len(parts)<2 or len(parts)==2 and parts[1].casefold() in {'windows','users','program files','program files (x86)','programdata'}:continue
             apps.append({**app,'location':ntpath.normpath(location),
-                         'location_verified':bool(app.get('registered_location')),
+                         'location_verified':verified,
                          'uninstall_available':bool(app.get('uninstall_string'))})
-        self._applications=(now,apps)
+        if full:
+            self._full_applications = (now, apps)
+        else:
+            self._applications = (now, apps)
         return apps
 
     def _read_excerpt(self, record: FileRecord, limit: int = 2048) -> dict:
@@ -150,13 +169,13 @@ class ScanEvidence:
         except (OSError, UnicodeError, KeyError):
             return {"status": "unavailable", "reason": "Contents could not be inspected."}
 
-    def tree_summary(self, path: str, *, max_records=20000, seconds=0.1) -> dict:
+    def tree_summary(self, path: str, *, max_records=20000, seconds=0.1, complete=False, cancelled=None) -> dict:
         """Summarise retained MFT evidence without opening files or following links."""
         entry = self.inspect(path)
         if 'error' in entry:
             return entry
         result = self.result
-        key = (entry['frn'], result.sizes_complete, result.sized_files)
+        key = (entry['frn'], result.sizes_complete, result.sized_files, complete)
         cache = getattr(self, '_tree_cache', {})
         default_limits = max_records == 20000 and seconds == 0.1
         if default_limits and key in cache:
@@ -166,21 +185,28 @@ class ScanEvidence:
         seen = set()
         extensions, flags = Counter(), Counter()
         examples, folders = {}, []
+        role_markers = {}
+        marker_names = {'pyproject.toml', 'package.json', 'appxmanifest.xml', 'manifest.json', 'readme.md',
+                        'steam.exe', 'steamapps', 'userdata', 'config.json', '.git', '.venv', 'node_modules'}
         files = directories = unknown_sizes = gaps = links = 0
         truncated = False
         deadline = time.monotonic() + seconds
-        # ponytail: bounded metadata work per item; large trees explicitly stay partial.
-        # A background aggregate can replace this walk if measured scans need it.
-        while pending and len(seen) < max_records and time.monotonic() < deadline:
+        while pending and (complete or (len(seen) < max_records and time.monotonic() < deadline)):
+            if cancelled and len(seen) % 1024 == 0 and cancelled():
+                return {'error': 'The hierarchy review was cancelled.'}
             frn = pending.popleft()
             if frn in seen:
                 gaps += 1
                 continue
             seen.add(frn)
             record = result.records.get(frn)
-            if record is None:
+            if record is None or frn in result.unresolved_frns:
                 gaps += 1
                 continue
+            if complete:
+                name = record.name.casefold()
+                if name in marker_names:
+                    role_markers.setdefault(name, frn)
             for mask, label in ((1,'read_only_attribute'),(2,'hidden'),(4,'system'),
                                 (0x200,'sparse'),(0x400,'reparse_point'),(0x800,'compressed'),
                                 (0x1000,'offline'),(0x4000,'encrypted')):
@@ -194,9 +220,12 @@ class ScanEvidence:
                         folders.append(frn)
                 if not record.attributes & 0x400:
                     children = result.children.get(frn, ())
-                    room = max(0, max_records - len(seen) - len(pending))
-                    truncated |= len(children) > room
-                    pending.extend(children[:room])
+                    if complete:
+                        pending.extend(children)
+                    else:
+                        room = max(0, max_records - len(seen) - len(pending))
+                        truncated |= len(children) > room
+                        pending.extend(children[:room])
             else:
                 files += 1
                 extension = ntpath.splitext(record.name)[1].casefold() or '(no extension)'
@@ -216,8 +245,12 @@ class ScanEvidence:
                    'subfolder_examples':[result.path_for(frn) for frn in folders],
                    'attributes_observed':dict(flags),'files_with_unknown_size':unknown_sizes,
                    'unfollowed_links':links,'missing_or_repeated_records':gaps,
-                   'coverage':'Bounded tree inspection is incomplete.' if partial else 'All reachable retained records in this item were inspected.',
+                   'coverage': ('Some records or link targets could not be included.' if complete
+                                else 'Bounded tree inspection is incomplete.') if partial
+                                else 'All reachable retained records in this item were inspected.',
                    'limits':'No active-use, backup, runtime dependency, access-permission or content verification.'}
+        if complete:
+            summary['role_markers'] = [result.path_for(frn) for frn in role_markers.values()]
         if root.is_directory:
             counts = result.stats.get(root.frn)
             if counts is not None:
@@ -234,6 +267,52 @@ class ScanEvidence:
             self._tree_cache = cache
         return summary
 
+    def explanation_hierarchy(self, path: str, *, cancelled=None) -> dict:
+        """Aggregate the retained subtree and use the whole verified parent chain.
+
+        Only representative names and usage clues are sent to the model.
+        """
+        from .known_folders import describe
+
+        item = self.inspect(path)
+        if 'error' in item:
+            return item
+        result = self.result
+        parents = []
+        current = result.records[item['frn']]
+        visited = {current.frn}
+        while current.frn != result.root_frn and current.parent_frn not in visited:
+            current = result.records.get(current.parent_frn)
+            if current is None or current.frn in result.unresolved_frns:
+                break
+            visited.add(current.frn)
+            parent_path = result.path_for(current.frn)
+            known = describe(parent_path)
+            parent = {'path': parent_path}
+            if known and not known.get('inside'):
+                parent['role'] = known['what']
+            parents.append(parent)
+            if current.attributes & 0x400:
+                return {'parents': parents, 'coverage': 'A linked parent prevents a subtree review.'}
+        summary = self.tree_summary(path, complete=True, cancelled=cancelled)
+        if 'error' in summary:
+            return summary
+        return {
+            'parents': parents if len(parents) <= 8 else parents[:6] + parents[-2:],
+            'parent_count': len(parents),
+            'coverage': summary['coverage'],
+            'scan_records_skipped_on_drive': result.skipped_records,
+            'files_observed': summary['files_observed'],
+            'subfolders_observed': summary['subfolders_observed'],
+            'file_types': [
+                {'extension': row['extension'], 'example_path': row['example_path']}
+                for row in summary['file_types']
+            ],
+            'subfolder_examples': summary['subfolder_examples'],
+            'role_markers': summary['role_markers'],
+            'unfollowed_links': summary['unfollowed_links'],
+        }
+
     def role_evidence(self, path: str) -> dict:
         """Bounded evidence about this item, not a declaration that it is safe."""
         key = ntpath.normcase(path)
@@ -249,10 +328,15 @@ class ScanEvidence:
                     "coverage": "Reparse point contents were not inspected.",
                     "dependencies_verified": False, "owner_verified": False}
         children = self.result.children.get(record.frn, ())
-        names = {self.result.records[frn].name.casefold(): frn for frn in children[:128]}
+        markers = {'steam.exe', 'steamapps', 'userdata', '.git', 'package.json', 'pyproject.toml', 'appmanifest.acf'}
+        names = {}
+        for frn in children:
+            child = self.result.records.get(frn)
+            if child is not None and child.name.casefold() in markers:
+                names[child.name.casefold()] = frn
         observed = [self.result.records[frn].name for frn in children[:12]]
         evidence = {"path": entry["path"], "observed_children": observed,
-                    "coverage": f"Sampled {min(len(children), 128)} of {len(children)} direct children.",
+                    "coverage": f"Checked {len(children)} direct names for known role markers. Listed names are examples.",
                     "role": "Unresolved", "basis": "Scan metadata", "contents_read": False,
                     "dependencies_verified": False, "owner_verified": False}
         applications=self._installed_applications()
@@ -621,6 +705,35 @@ class ScanEvidence:
                 if actual and ntpath.normcase(actual) == requested:
                     return self._entry(record)
         return {"error": "Path was not found in the current scan.", "path": path}
+
+    def program_file_examples(self, item, excluded):
+        """Sample program files beneath a folder without opening files or following links."""
+        pending = deque([(item['frn'], item['path'], 0)])
+        visited = {item['frn']}
+        examples = {}
+        remaining = 2000
+        while pending and remaining and len(examples) < 5:
+            parent, folder, depth = pending.popleft()
+            for frn in self.result.children.get(parent, ())[:remaining]:
+                remaining -= 1
+                record = self.result.records[frn]
+                if frn in visited or record.attributes & 0x400:
+                    continue
+                visited.add(frn)
+                path = ntpath.join(folder, record.name)
+                if ntpath.normcase(path) in excluded:
+                    continue
+                if record.is_directory:
+                    if depth < 4:
+                        pending.append((frn, path, depth + 1))
+                elif record.name.lower().endswith(('.exe', '.sys', '.dll', '.cmd', '.bat', '.ps1')):
+                    branch = ntpath.relpath(path, item['path']).split(ntpath.sep)[0] if depth else '.'
+                    previous = examples.get(branch, '')
+                    if not previous or previous.lower().endswith('.dll') and not path.lower().endswith('.dll'):
+                        examples[branch] = path
+                    if len(examples) >= 5:
+                        break
+        return list(examples.values())
 
     def scoped_items(self, path: str, limit: int = 8) -> dict:
         """Direct children only: do not mistake a tiny nested component for a candidate."""

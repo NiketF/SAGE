@@ -1,10 +1,13 @@
 """Regression checks for runtime queueing, intent and evidence validation."""
 import io
 import json
+import os
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_drive_conversation import scan
@@ -75,25 +78,54 @@ class ResponseRuntimeTests(unittest.TestCase):
         a=self.assistant(respond);a.answer('hello')
         self.assertEqual(a.answer('try again'),'Ready to help.');self.assertEqual(len(calls),2)
 
-    def test_hardware_placement_has_one_startup_fallback_and_shared_options(self):
-        payloads=[]
-        def open_request(request,**kwargs):
-            payload=json.loads(request.data);payloads.append(payload)
-            if request.full_url.endswith('/show'):
-                return io.BytesIO(json.dumps({'model_info':{'general.architecture':'example','example.block_count':4}}).encode())
-            if payload['options']['num_gpu']==6:raise OSError('Preferred placement unavailable')
-            return io.BytesIO(b'{"done":true}')
-        with patch.object(OllamaClient,'_gpu_layers',{}),patch.object(OllamaClient,'_ensure_server'),patch('sage.services.context_budget.ContextBudget.prepare'), patch.object(OllamaClient,'running_model',return_value=None),\
+    def test_cold_preload_uses_one_prompt_free_request(self):
+        client = OllamaClient()
+        with patch.object(client, '_ensure_server'), patch.object(client._context_budget(), 'prepare'), \
+             patch.object(client, 'running_model', return_value=None), \
              patch('sage.services.local_ai.urllib.request.build_opener') as opener:
-            opener.return_value.open.side_effect=open_request
-            client=OllamaClient();client.warm()
-            self.assertTrue(all('messages' not in row for row in payloads))
-            self.assertEqual([row['options']['num_gpu'] for row in payloads if 'options' in row],[6,-1])
-            self.assertEqual(client._runtime_options(),{'num_ctx':8192,'num_batch':128,'num_gpu':-1})
-            self.assertFalse(client.loading.is_set());self.assertTrue(client.wait_for_warm(0))
+            send = opener.return_value.open
+            send.return_value = io.BytesIO(b'{"done":true,"load_duration":25000000}')
+            timings = {}
+            client.warm(timings=timings)
+            send.assert_called_once()
+            payload = json.loads(send.call_args.args[0].data)
+            self.assertNotIn('prompt', payload)
+            self.assertNotIn('messages', payload)
+            self.assertEqual(payload['keep_alive'], -1)
+            self.assertEqual(payload['options']['num_gpu'], -1)
+            self.assertEqual(timings['preload_attempts'][0]['ollama_load_seconds'], .025)
+            self.assertIn('context_guard_seconds', timings)
+            self.assertTrue(client.wait_for_warm(0))
+            send.return_value = io.BytesIO(b'{"done":true}')
+            client.release_owned_model()
+            self.assertEqual(json.loads(send.call_args.args[0].data)['keep_alive'], 0)
+
+    def test_timeout_does_not_retry_model_loading(self):
+        client = OllamaClient()
+        with patch.object(client, '_ensure_server'), patch.object(client._context_budget(), 'prepare'), \
+             patch.object(client, 'running_model', return_value=None), \
+             patch('sage.services.local_ai.urllib.request.build_opener') as opener:
+            opener.return_value.open.side_effect = TimeoutError()
+            with self.assertRaisesRegex(RuntimeError, 'Local model is not ready'):
+                client.warm()
+            opener.return_value.open.assert_called_once()
+            self.assertTrue(client.wait_for_warm(0))
+
+    def test_missing_tokenizer_does_not_block_model_preload(self):
+        from sage.services.context_budget import ContextBudget
+        budget = ContextBudget('http://127.0.0.1:11434/api/chat', 'qwen3.5:4b')
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'LOCALAPPDATA': directory}), \
+             patch.dict(sys.modules, {'tokenizers': SimpleNamespace(Tokenizer=object())}), \
+             patch('sage.services.context_budget.threading.Thread') as worker, \
+             patch('sage.services.context_budget.urllib.request.build_opener') as opener:
+            self.assertFalse(budget.prepare())
+            self.assertFalse(budget.prepare())
+            opener.assert_not_called()
+            worker.return_value.start.assert_called_once()
+            self.assertEqual(budget.select([], None, None, 32, 4096)[0], 8192)
 
     def test_preload_reuses_resident_gpu_placement(self):
-        with patch.object(OllamaClient,'_gpu_layers',{}),patch.object(OllamaClient,'_ensure_server'),\
+        with patch.object(OllamaClient,'_ensure_server'),\
              patch('sage.services.context_budget.ContextBudget.prepare'), patch.object(OllamaClient,'running_model',return_value={}),\
              patch('sage.services.local_ai.urllib.request.build_opener') as opener:
             send=opener.return_value.open
@@ -106,17 +138,19 @@ class ResponseRuntimeTests(unittest.TestCase):
             self.assertEqual(timings['preload_attempts'][0]['ollama_load_seconds'],.025)
             request=send.call_args.args[0]
             self.assertTrue(request.full_url.endswith('/generate'))
-            self.assertEqual(json.loads(request.data)['options'],{**client._runtime_options(),'num_predict':1})
+            self.assertEqual(json.loads(request.data)['options'],client._runtime_options())
             self.assertEqual(client._runtime_options()['num_gpu'],-1)
 
-    def test_compatible_resident_model_skips_preload(self):
+    def test_compatible_resident_model_renews_session_residency(self):
         client = OllamaClient()
         with patch.object(client, '_ensure_server'), patch.object(client._context_budget(), 'prepare'), \
              patch.object(client, 'running_model', return_value={'context_length': client._runtime_options()['num_ctx']}), \
              patch('sage.services.local_ai.urllib.request.build_opener') as opener:
+            opener.return_value.open.return_value = io.BytesIO(b'{"done":true}')
             timings = {}
             client.warm(timings=timings)
-            opener.return_value.open.assert_not_called()
+            request = opener.return_value.open.call_args.args[0]
+            self.assertEqual(json.loads(request.data)['keep_alive'], -1)
             self.assertTrue(timings['resident_context_reused'])
             self.assertTrue(client.wait_for_warm(0))
 

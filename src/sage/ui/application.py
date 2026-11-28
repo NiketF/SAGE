@@ -119,7 +119,7 @@ class SageController:
                     timings.update(status="failed", error_type=type(exc).__name__)
                 status = f"Local AI unavailable: {exc}"
             if timings is None:
-                self._events.put(("ai_status", client.ready(), status))
+                self._events.put(("ai_status", client.runtime_state(), status))
                 return
             running = client.running_model()
             timings.update(model=client.model, online=running is not None,
@@ -128,7 +128,7 @@ class SageController:
                 for key in ("size", "size_vram", "context_length"):
                     if type(running.get(key)) is int:
                         timings[key] = running[key]
-            self._events.put(("ai_status", running is not None, status, timings, started))
+            self._events.put(("ai_status", "Online" if running is not None else client.runtime_state(), status, timings, started))
 
         threading.Thread(target=worker, daemon=True, name="sage-ai-warmup").start()
 
@@ -137,7 +137,7 @@ class SageController:
         self._ai_status_job = None
 
         def worker() -> None:
-            self._events.put(("ai_status", OllamaClient().ready(), None))
+            self._events.put(("ai_status", OllamaClient().runtime_state(), None))
 
         threading.Thread(target=worker, daemon=True, name="sage-ai-status").start()
 
@@ -237,8 +237,8 @@ class SageController:
             while True:
                 event = self._events.get_nowait()
                 if event[0] == "ai_status":
-                    _, ready, startup_status = event[:3]
-                    self.assistant_panel.model_status.set("Local AI: Online" if ready else "Local AI: Offline")
+                    _, state, startup_status = event[:3]
+                    self.assistant_panel.model_status.set(f"Local AI: {state}")
                     if len(event) > 3:
                         self._ai_timings["startup"] = event[3]
                         event[3]["status_handoff_seconds"] = round(time.monotonic()-event[4], 3)
@@ -344,7 +344,11 @@ class SageController:
                         write_ai_timings(self._ai_timings)
                     if len(event) > 4 and event[4]:
                         suggestions = [s for s in event[4] if not self.tree_panel.changes.affected(s.path)]
-                        self.assistant_panel.add_cleanup_actions(suggestions, self._delete_suggestion)
+                        inventory = self._conversation.last_timings.get("status") == "removal_inventory"
+                        if inventory:
+                            self.assistant_panel.add_cleanup_actions(suggestions, self._delete_suggestion, show_details=False)
+                        else:
+                            self.assistant_panel.add_cleanup_actions(suggestions, self._delete_suggestion)
                         self._conversation.remember_suggestions(event[4])
                     if len(event) > 5 and event[5]:
                         self.assistant_panel.add_open_buttons(event[5], self._open_settings)
@@ -633,8 +637,9 @@ class SageController:
                     if type(metrics.get(key)) in (int, float):
                         report[key] = round(metrics[key], 3)
                 report["model_calls_detail"] = [
-                    {key.replace("_duration", "_seconds"): round(call[key]/1e9, 3) for key in
-                     ("load_duration", "prompt_eval_duration", "eval_duration") if type(call.get(key)) is int}
+                    {**{key.replace("_duration", "_seconds"): round(call[key]/1e9, 3) for key in
+                        ("load_duration", "prompt_eval_duration", "eval_duration") if type(call.get(key)) is int},
+                     **{key: call[key] for key in ("request_seconds", "first_output_seconds") if key in call}}
                     for call in metrics.get("model_metrics", [])
                 ]
             timing_event = (report, started) if report is not None else None
@@ -868,8 +873,7 @@ class SageController:
             if current is None:
                 self._messages.showinfo(
                     APP_NAME,
-                    "Windows did not allow deleting this item, or it is no longer a registered installation. "
-                    "A refusal is stored in the sensitive-item database.",
+                    "This item is no longer eligible for direct removal. Refresh the cleanup list for the current guidance.",
                 )
                 return
             suggestion = current
@@ -1115,6 +1119,7 @@ class SageController:
         self._size_cancel.set()
         self._drive_refresh_closed = True
         self._conversation.cancel()
+        self._conversation.client.release_owned_model()
         if self._drive_refresh_job is not None:
             self.after_cancel(self._drive_refresh_job)
         if self._ai_status_job is not None:

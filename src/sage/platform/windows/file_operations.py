@@ -10,6 +10,8 @@ import sys
 from ctypes import wintypes
 from contextlib import contextmanager
 
+from .delete_access import recycle_bin_path, windows_system_path
+
 FO_MOVE = 0x0001
 FO_COPY = 0x0002
 FO_DELETE = 0x0003
@@ -69,6 +71,10 @@ def shell_file_operation(
     if action in {"copy", "move", "rename"} and not destination:
         raise ValueError("A destination is required for this operation.")
 
+    if action == "recycle" and any(
+        windows_system_path(path, include_ancestors=True) or recycle_bin_path(path) for path in sources
+    ):
+        raise PermissionError("Use the Windows cleanup action for this location.")
     from_buffer = _multistring(sources)
     to_buffer = _multistring([destination]) if destination else None
     operation = SHFILEOPSTRUCTW()
@@ -142,6 +148,8 @@ def delete_permanently(path: str, contents_only: bool = False, rejected: list | 
     absolute = os.path.abspath(path)
     if not os.path.isabs(path) or '\0' in path or not os.path.splitdrive(absolute)[1].strip('\\/'):
         raise ValueError('Refusing to delete a drive root, relative path, or invalid path.')
+    if windows_system_path(absolute, include_ancestors=True) or recycle_bin_path(absolute):
+        raise PermissionError("Use the Windows cleanup action for this location.")
     with _cleanup_path(absolute, contents_only):
         return _delete_permanently(absolute, contents_only, rejected)
 

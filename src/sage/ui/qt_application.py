@@ -449,7 +449,7 @@ class Composer(QTextEdit):
         self.setAcceptRichText(False)
         self.setPlaceholderText("Hold Left Ctrl while typing a file or folder name")
         self.setAccessibleName("Ask SAGE")
-        self.setFixedHeight(76)
+        self.setFixedHeight(72)
         self._popup = QListWidget(parent)
         self._popup.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._popup.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -830,13 +830,20 @@ class Chat(QWidget):
     def _model_status_changed(self, value):
         self._ai_ready = value == "Local AI: Online"
         if self._reply_start is None:
-            self.set_status("Ready for your question." if self._ai_ready else "Local AI is unavailable.")
+            self.set_status("Ready for your question." if self._ai_ready else
+                            "The model will load when you ask." if value.endswith("Unloaded") else
+                            "Local AI is unavailable." if value.endswith("Offline") else "Loading local AI.")
 
     def set_status(self, phase):
         if not self._ai_ready and phase in {"Ready", "Ready for your question."}:
-            phase = "Loading local AI…" if self.model_status.get().endswith("Loading") else "Local AI is unavailable."
+            state = self.model_status.get()
+            phase = ("Loading local AI." if state.endswith("Loading") else
+                     "The model will load when you ask." if state.endswith("Unloaded") else
+                     "Local AI is unavailable.")
         self._phase = phase
         self.status.setText(phase)
+        if self._reply_start is not None and not self._reply_has_text:
+            self._insert(f"*{phase}*", replace=True, formatted=True)
 
     def _advance_fact(self):
         fact = next(self._facts, None)
@@ -851,6 +858,7 @@ class Chat(QWidget):
     def begin_reply(self, facts_provider=None):
         self.set_reply_context(None, [])
         self._notices = []
+        self._reply_has_text = False
         self._reply_start = self._insert("\n\nSAGE\n")
         self._buffer.clear()
         self.set_status("Preparing your request…")
@@ -869,13 +877,15 @@ class Chat(QWidget):
     def _flush(self):
         self._batch.stop()
         if self._buffer:
-            self._insert("".join(self._buffer))
+            self._insert("".join(self._buffer), replace=not self._reply_has_text)
+            self._reply_has_text = True
             self._buffer.clear()
 
     def reset_reply(self):
         self._buffer.clear()
         if self._reply_start is not None:
-            self._insert("", replace=True)
+            self._reply_has_text = False
+            self._insert(f"*{self._phase}*", replace=True, formatted=True)
 
     def finish_reply(self, message):
         self._batch.stop()
@@ -945,16 +955,19 @@ class Chat(QWidget):
         else:
             self.set_status("This action is out of date. Refresh the drive analysis.")
 
-    def add_cleanup_actions(self, suggestions, on_delete):
+    def add_cleanup_actions(self, suggestions, on_delete, *, show_details=True):
         for number, suggestion in enumerate(suggestions, 1):
-            self.write("SAGE", f"{number}. {format_bytes(suggestion.allocated)}  {suggestion.path}\n"
-                       f"{suggestion.title}. {suggestion.reason}")
+            if show_details:
+                self.write("SAGE", f"{number}. {format_bytes(suggestion.allocated)}  {suggestion.path}\n"
+                           f"{suggestion.title}. {suggestion.reason}")
             if suggestion.action.startswith("uninstall:"):
                 label = "Uninstall app"
             elif suggestion.action == "empty_recycle_bin":
                 label = "Empty Recycle Bin"
             else:
                 label = "Delete contents permanently" if suggestion.contents_only else "Delete permanently"
+            if not show_details and len(suggestions) > 1:
+                label = f"{number}. {label}"
             self._insert_action(label, lambda item=suggestion: on_delete(item), path=suggestion.path)
 
     def clear_scan_actions(self):
@@ -1200,7 +1213,7 @@ class QtApplication(QWidget, SageController):
 
         self.assistant_panel = Chat(self)
         split.addWidget(self.assistant_panel)
-        split.setSizes([690, 750])
+        split.setSizes([560, 880])
         split.setStretchFactor(0, 2)
         split.setStretchFactor(1, 3)
         self.status_var = Field(plain_label("Discovering drives…"))

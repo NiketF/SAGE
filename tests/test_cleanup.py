@@ -5,6 +5,7 @@ import unittest
 
 from sage.config import FILE_ATTRIBUTE_DIRECTORY
 from sage.models import FileRecord, VolumeInfo
+from sage.platform.windows.delete_access import windows_system_path
 from sage.platform.windows.file_operations import delete_permanently
 from sage.services.cleanup import find_cleanup_suggestions
 from sage.services.hierarchy import build_scan_result, calculate_directory_sizes
@@ -60,7 +61,6 @@ class CleanupSuggestionTests(unittest.TestCase):
         self.assertEqual([s.path for s in suggestions], [
             r'C:\Users\hp\AppData\Local\Temp',
             r'C:\Users\hp\Downloads\LARGE.MSI',
-            r'C:\Windows\SoftwareDistribution\Download',
             r'C:\Users\hp\AppData\Local\Google\Chrome\User Data\Default\Cache',
             r'C:\Users\hp\Projects\site\node_modules',
             r'C:\Users\hp\Downloads\tool-setup.exe'])
@@ -73,28 +73,39 @@ class CleanupSuggestionTests(unittest.TestCase):
     def test_size_threshold_and_result_limit_remain_unchanged(self):
         result = cleanup_scan()
         self.assertEqual([s.path for s in find_cleanup_suggestions(result, minimum=500*MB)], [
-            r'C:\Windows\SoftwareDistribution\Download',
             r'C:\Users\hp\AppData\Local\Google\Chrome\User Data\Default\Cache'])
         self.assertEqual([s.path for s in find_cleanup_suggestions(result, limit=1)],
-                         [r'C:\Windows\SoftwareDistribution\Download'])
+                         [r'C:\Users\hp\AppData\Local\Google\Chrome\User Data\Default\Cache'])
         self.assertEqual(find_cleanup_suggestions(result, minimum=10000*MB), [])
 
     def test_lists_specific_regenerable_items_largest_first(self):
         suggestions = find_cleanup_suggestions(cleanup_scan())
         paths = [s.path for s in suggestions]
         self.assertEqual(paths, [
-            "C:\\Windows\\SoftwareDistribution\\Download",
             "C:\\Users\\hp\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache",
             "C:\\Users\\hp\\Projects\\site\\node_modules",
             "C:\\Users\\hp\\AppData\\Local\\Temp",
             "C:\\Users\\hp\\Downloads\\tool-setup.exe",
         ])
         self.assertTrue(suggestions[0].contents_only)
-        self.assertFalse(suggestions[2].contents_only)
+        self.assertFalse(suggestions[1].contents_only)
         self.assertNotIn("thesis.docx", " ".join(paths))
         self.assertNotIn("photo.png", " ".join(paths))
         self.assertNotIn("C:\\Tools\\resources\\app\\node_modules", paths)
         self.assertNotIn("C:\\Users\\hp\\Projects\\loose\\node_modules", paths)
+
+    def test_active_windows_paths_are_blocked_before_file_operations(self):
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"SystemRoot": r"C:\OiS"}):
+            self.assertTrue(windows_system_path(r"C:\OiS\SystemApps"))
+            self.assertTrue(windows_system_path(r"\\?\C:\OiS\SystemApps"))
+            self.assertFalse(windows_system_path(r"C:\OiS-Backup\SystemApps"))
+            self.assertFalse(windows_system_path(r"E:\OiS\SystemApps"))
+            if os.name == "nt":
+                with patch("sage.platform.windows.file_operations._cleanup_path") as open_path:
+                    with self.assertRaises(PermissionError):
+                        delete_permanently(r"C:\OiS\SystemApps")
+                    open_path.assert_not_called()
 
     def test_cleanup_question_answers_without_model_and_returns_buttons(self):
         def forbidden(_payload):
@@ -103,16 +114,16 @@ class CleanupSuggestionTests(unittest.TestCase):
         assistant = ConversationAssistant(cleanup_scan(), OllamaClient(transport=forbidden))
         answer = assistant.answer("I want to clear some space in c drive, which files are safe to delete")
         self.assertIn("Review these", answer)
-        self.assertEqual(len(assistant.last_suggestions), 5)
+        self.assertEqual(len(assistant.last_suggestions), 4)
 
-    def test_verified_cache_under_windows_is_not_refused(self):
-        def fake(_payload):
-            return {"message": {"content": "C:\\Windows\\SoftwareDistribution\\Download uses 1.2 GB; delete it below."}}
+    def test_active_windows_cache_is_referred_to_windows_cleanup(self):
+        def forbidden(_payload):
+            self.fail("Windows removal advice should not be delegated to the model")
 
-        assistant = ConversationAssistant(cleanup_scan(), OllamaClient(transport=fake))
-        answer = assistant.answer("Can I delete C:\\Windows\\SoftwareDistribution\\Download?")
-        self.assertNotIn("Do not directly delete", answer)
-        self.assertEqual([s.path for s in assistant.last_suggestions], ["C:\\Windows\\SoftwareDistribution\\Download"])
+        assistant = ConversationAssistant(cleanup_scan(), OllamaClient(transport=forbidden))
+        answer = assistant.answer(r"Can I delete C:\Windows\SoftwareDistribution\Download?")
+        self.assertIn("Cleanup recommendations", answer)
+        self.assertEqual(assistant.last_suggestions, [])
 
 
 class ScopedQuestionTests(unittest.TestCase):
@@ -149,15 +160,13 @@ class ScopedQuestionTests(unittest.TestCase):
         self.assertIn("C:\\Users\\hp\\Documents", documents)
         self.assertNotIn("Downloads", documents)
 
-    def test_selected_text_is_resolved_and_sent(self):
+    def test_quoted_windows_suggestion_cannot_restore_a_delete_button(self):
         assistant, payloads = self._assistant()
-        quote = "1. 1.2 GB  C:\\Windows\\SoftwareDistribution\\Download\nWindows Update download cache."
-        assistant.answer("is this safe to delete?", quoted=quote)
-        context = self._context(payloads[0])
-        self.assertEqual(context["selected_text"], quote)
-        self.assertEqual(context["matched_items"][0]["path"], "C:\\Windows\\SoftwareDistribution\\Download")
-        self.assertIn("Windows Update download cache", context["matched_items"][0]["verified_cleanup"])
-        self.assertEqual([s.path for s in assistant.last_suggestions], ["C:\\Windows\\SoftwareDistribution\\Download"])
+        quote = r"1. 1.2 GB C:\Windows\SoftwareDistribution\Download"
+        answer = assistant.answer("Is this safe to delete?", quoted=quote)
+        self.assertIn("Cleanup recommendations", answer)
+        self.assertEqual(payloads, [])
+        self.assertEqual(assistant.last_suggestions, [])
 
     def test_quoted_suggestion_ignores_protected_tree_selection(self):
         assistant, payloads = self._assistant()

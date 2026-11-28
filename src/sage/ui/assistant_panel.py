@@ -194,7 +194,7 @@ class AssistantPanel(ttk.Frame):
         self.question = tk.Text(
             composer,
             wrap="word",
-            height=3,
+            height=5,
             font=FONT,
             background=SURFACE,
             foreground=TEXT,
@@ -381,17 +381,19 @@ class AssistantPanel(ttk.Frame):
         self._hover_button.hide()
         self.quote_bar.grid_remove()
 
-    def add_cleanup_actions(self, suggestions: list, on_delete: Callable) -> None:
+    def add_cleanup_actions(self, suggestions: list, on_delete: Callable, *, show_details=True) -> None:
         """List verified cleanup items, each with its own delete button."""
         if not suggestions:
             return
         self.transcript.configure(state="normal")
         for index, suggestion in enumerate(suggestions, 1):
-            self.transcript.insert("end", f"\n\n{index}. ")
-            self.transcript.insert("end", format_bytes(suggestion.allocated), ("bold",))
-            self.transcript.insert("end", "  ")
-            self.transcript.insert("end", suggestion.path, ("code",))
-            self.transcript.insert("end", f"\n{suggestion.title}. {suggestion.reason}\n")
+            self.transcript.insert("end", "\n\n")
+            if show_details:
+                self.transcript.insert("end", f"{index}. ")
+                self.transcript.insert("end", format_bytes(suggestion.allocated), ("bold",))
+                self.transcript.insert("end", "  ")
+                self.transcript.insert("end", suggestion.path, ("code",))
+                self.transcript.insert("end", f"\n{suggestion.title}. {suggestion.reason}\n")
             if suggestion.action.startswith("uninstall:"):
                 label = "Uninstall app"
                 btn_style = "Accent.TButton"
@@ -401,6 +403,8 @@ class AssistantPanel(ttk.Frame):
             else:
                 label = "Delete contents permanently" if suggestion.contents_only else "Delete permanently"
                 btn_style = "Danger.TButton"
+            if not show_details and len(suggestions) > 1:
+                label = f"{index}. {label}"
             button = ttk.Button(self.transcript, text=label, style=btn_style, command=lambda item=suggestion: on_delete(item))
             self._cleanup_buttons.append((button, suggestion.path))
             self.transcript.window_create("end", window=button, pady=2)
@@ -449,7 +453,9 @@ class AssistantPanel(ttk.Frame):
         self.ask_button.configure(state="disabled")
         self.stop_button.configure(state="normal" if self.on_cancel else "disabled")
         self.assess_button.configure(state="disabled")
-        self.stage_text.set("Preparing your request…")
+        self._pending_stage = "Preparing your request..."
+        self.stage_text.set(self._pending_stage)
+        self._render_reply()
         self._started = time.monotonic()
         facts=self._facts_provider() if self._facts_provider else ()
         if facts:
@@ -462,6 +468,9 @@ class AssistantPanel(ttk.Frame):
         """Called by the backend with a real stage update."""
         self._got_backend_status = True
         self.stage_text.set(phase)
+        if self._reply_mark is not None and not self._reply_buffer:
+            self._pending_stage = phase
+            self._render_reply()
         if phase.startswith(('Explaining ','Finding ')):
             self.target_text.set(phase)
         if not self._facts_active:self._phase = phase
@@ -538,7 +547,8 @@ class AssistantPanel(ttk.Frame):
         self.transcript.delete(self._reply_mark, end)
         self.transcript.mark_set("assistant_reply_insert", self._reply_mark)
         self.transcript.mark_gravity("assistant_reply_insert", "right")
-        for text, tags in markdown_spans(self._reply_buffer.replace("\\\\", "\\"), partial=not final):
+        display = self._reply_buffer if self._reply_buffer or final else f"*{self._pending_stage}*"
+        for text, tags in markdown_spans(display.replace("\\\\", "\\"), partial=not final):
             self.transcript.insert("assistant_reply_insert", text, tags)
         self.transcript.mark_set("assistant_reply_end", "assistant_reply_insert")
         self.transcript.mark_unset("assistant_reply_insert")

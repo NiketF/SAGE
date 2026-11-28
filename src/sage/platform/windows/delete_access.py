@@ -8,8 +8,11 @@ the install registration, not from a list of folder names.
 from __future__ import annotations
 
 import ctypes
+import json
 import ntpath
 import os
+import re
+import subprocess
 import time
 from ctypes import wintypes
 
@@ -37,10 +40,29 @@ class _GUID(ctypes.Structure):
                 ("Data3", wintypes.WORD), ("Data4", wintypes.BYTE * 8)]
 
 
+def windows_system_path(path: str, *, include_ancestors: bool = False) -> bool:
+    """Check the active installation boundary independently of delete access."""
+    def key(value):
+        return ntpath.normcase(ntpath.normpath(value.removeprefix("\\\\?\\"))).rstrip("\\")
+
+    target = key(path)
+    root = key(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or
+               ntpath.join((os.environ.get("SystemDrive") or "C:") + "\\", "Windows"))
+    return (target == root or target.startswith(root + "\\") or
+            include_ancestors and root.startswith(target + "\\"))
+
+
+def recycle_bin_path(path: str) -> bool:
+    """Match the Windows-managed Recycle Bin tree on a volume."""
+    path = ntpath.normpath(path.removeprefix("\\\\?\\"))
+    drive, tail = ntpath.splitdrive(path)
+    return bool(drive and tail.lstrip("\\").split("\\", 1)[0].casefold() == '$recycle.bin')
+
+
 def probe(path: str) -> dict | None:
     """Return a refusal when Windows will not delete this path. None means the open succeeded."""
     if os.name != "nt":
-        return None
+        return _block(path, "unchecked", "Windows checks are unavailable on this platform.")
     absolute = ntpath.normpath(path)
     if not ntpath.splitdrive(absolute)[1].strip("\\/"):
         return _block(absolute, "access_denied", "Windows does not allow deleting a drive root.", win_error=5)
@@ -50,20 +72,81 @@ def probe(path: str) -> dict | None:
                                    wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
     kernel.CreateFileW.restype = wintypes.HANDLE
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    if _protected_file(absolute):
+        return _block(absolute, "wrp", "Windows Resource Protection covers this file.",
+                      attributes=_attributes(absolute))
     handle = kernel.CreateFileW(native, _DELETE, _SHARE, None, _OPEN_EXISTING, _BACKUP_AND_REPARSE, None)
     if handle == _INVALID:
         error = ctypes.get_last_error()
         if error not in _DENIED:
-            return None
+            return _block(absolute, "unchecked", f"Windows could not verify delete access (error {error}).",
+                          win_error=error)
         source = "sharing" if error in {32, 33} else "access_denied"
         reason = ("Windows reported this item in use." if source == "sharing"
                   else "Windows denied delete access to this item.")
         return _block(absolute, source, reason, win_error=error, owner=_owner(native), attributes=_attributes(absolute))
     kernel.CloseHandle(handle)
-    if _protected_file(absolute):
-        return _block(absolute, "wrp", "Windows resource protection does not allow deleting this file.",
-                      attributes=_attributes(absolute))
     return None
+
+
+def registered_dependencies(path: str) -> tuple[list[str], bool]:
+    """Find service and driver payloads at or below this path without opening any files."""
+    images, complete = registered_service_images()
+    target = ntpath.normcase(ntpath.normpath(path))
+    return sorted({name for image, name in images
+                   if image == target or image.startswith(target.rstrip("\\") + "\\")}), complete
+
+
+def registered_service_images() -> tuple[list[tuple[str, str]], bool]:
+    """Read service and driver paths once for a folder inventory."""
+    if os.name != "nt":
+        return [], False
+    import winreg
+
+    windows = os.environ.get("SystemRoot", r"C:\Windows")
+    matches = []
+    complete = True
+    # Service ImagePath can contain arguments. Test the executable path, never
+    # the service's display name or a substring of an unrelated directory.
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services") as services:
+            for index in range(winreg.QueryInfoKey(services)[0]):
+                name = winreg.EnumKey(services, index)
+                try:
+                    with winreg.OpenKey(services, name) as service:
+                        images = []
+                        try:
+                            images.append(winreg.QueryValueEx(service, "ImagePath")[0])
+                        except FileNotFoundError:
+                            pass
+                        try:
+                            with winreg.OpenKey(service, "Parameters") as parameters:
+                                images.append(winreg.QueryValueEx(parameters, "ServiceDll")[0])
+                        except FileNotFoundError:
+                            pass
+                except OSError:
+                    # Some unrelated system registrations can be unreadable.
+                    # Keep any readable evidence and report this partial view.
+                    complete = False
+                    continue
+                for image in images:
+                    if not isinstance(image, str):
+                        continue
+                    image = os.path.expandvars(image.strip())
+                    if image.startswith('"'):
+                        image = image.split('"', 2)[1]
+                    else:
+                        image = re.split(r"(?i)(?<=\.exe)\s|(?<=\.sys)\s|(?<=\.dll)\s", image, maxsplit=1)[0]
+                    image = image.removeprefix("\\??\\").removeprefix("\\\\?\\")
+                    if image.lower().startswith("\\systemroot\\"):
+                        image = ntpath.join(windows, image[len("\\systemroot\\"):])
+                    elif image.lower().startswith("system32\\"):
+                        image = ntpath.join(windows, image)
+                    image = ntpath.normcase(ntpath.normpath(image))
+                    matches.append((image, name))
+    except OSError:
+        complete = False
+    return matches, complete
 
 
 def personal_folders() -> tuple[str, ...]:
@@ -84,6 +167,32 @@ def personal_folders() -> tuple[str, ...]:
             found.append(ntpath.normpath(pointer.value))
         ole.CoTaskMemFree(ctypes.cast(pointer, ctypes.c_void_p))
     return tuple(dict.fromkeys(found))
+
+
+def provisioned_app_names() -> list[str]:
+    """Read AppX/MSIX package names provisioned for new users on this PC."""
+    if os.name != "nt":
+        raise RuntimeError("The provisioned app inventory requires Windows.")
+    windows = os.environ.get("SystemRoot") or r"C:\Windows"
+    powershell = ntpath.join(windows, r"System32\WindowsPowerShell\v1.0\powershell.exe")
+    query = (
+        "$ErrorActionPreference = 'Stop'; "
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new(); "
+        "$names = @(Get-AppxProvisionedPackage -Online | Select-Object -ExpandProperty DisplayName); "
+        "ConvertTo-Json -InputObject $names -Compress"
+    )
+    result = subprocess.run(
+        [powershell, "-NoProfile", "-NonInteractive", "-Command", query],
+        stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=12,
+        creationflags=subprocess.CREATE_NO_WINDOW, check=True,
+    )
+    names = json.loads(result.stdout)
+    if not isinstance(names, list) or any(
+        not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9.-]+", name)
+        for name in names
+    ):
+        raise ValueError("Unexpected format in the Windows provisioned app inventory.")
+    return sorted(set(names), key=str.casefold)
 
 
 def package_roots(deadline: float) -> list[dict]:

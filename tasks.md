@@ -196,3 +196,33 @@ Those explicit decisions were subsequently approved and implemented; see the 202
 Retained same-model verified 4096-token preferred context with larger-input 8192 fallback and explicit over-budget refusal. Full retained state is not trimmed for fitting. Added validated local tokenizer dependency/cache; unsupported verification preserves legacy 8K. Intent classification can return a supplied scanned-name reference; name ambiguity and source-role planning remain engine verified. Fixed stale result-number substitution and destination/source confusion found by live checks. Advice retains prior user need; background embedding startup waits for chat warm-up.
 
 Real app/real local-model samples improved to roughly 7–12 seconds for the checked general/search/overview requests and 16–18 seconds for advice. The current 4K runtime fit fully on the test GPU. These are controlled samples, not a guarantee or full C scan. Evidence combines targeted runs in work/sage-profile-20261115/final-evidence.json; rejected early wrong-target false passes remain recorded. No CLI AI-query/unittest tests. Native mouse/visual, full C assessment and broad human advice review remain pending. No reset/stash/commit/push; existing features and C assessment policy retained.
+
+
+## Removal verdicts and local AI response - 2026-11-27
+
+- [x] Check the named item on the scanned drive. Require a scan of the requested drive first.
+- [x] Separate delete access, Windows protection, registered dependencies, and removal impact.
+- [x] Show inventory items once and show temporary progress inside the taller assistant composer flow.
+- [x] Separate startup, first output, and generation. Keep the chat model resident during the session.
+- [x] Check native Windows protection and access read-only. Verify streaming past the initial deadline in a controlled test.
+- [x] Verify the Qt composer, model states, and in-reply progress with the installed PySide6 runtime offscreen.
+- [ ] Verify live Ollama generation on the main machine. The available server stalled even on a direct generation request.
+
+## Local AI cold start
+
+- [x] Preload once with Ollama's automatic placement and retain the model for the app session.
+- [x] Cache a missing tokenizer off the startup path. Keep the existing 8K fallback for that session.
+- [x] Record tokenizer verification and model load separately.
+
+## Natural-language drive cleanup
+
+- [x] Use the local model to distinguish assessing one item from reviewing a folder or drive.
+- [x] Verify the target against the scan and preserve scope through numbered clarification.
+- [x] Show verified desktop apps and eligible cleanup items inside the scanned area. Check registered services, drivers, and managed components.
+- [x] Verify missing install locations only when the scan confirms both the app executable and its uninstaller in the same folder.
+- [x] Keep Windows and Recycle Bin folders protected from direct removal.
+
+- [x] Offer a read-only folder or contents review if the local model cannot interpret a verified folder request.
+
+- [x] Check cleanup against directory metadata from five local NTFS drives. Explain nested install folders and show program-file examples for unregistered software.
+- [x] Allow 180 seconds for cold preload. A local first-output probe took 115 seconds.

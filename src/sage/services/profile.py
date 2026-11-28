@@ -45,7 +45,7 @@ def attribute_names(attributes: int) -> list[str]:
     return [name for flag, name in _ATTRIBUTE_NAMES if attributes & flag]
 
 
-def installed_apps(*,seconds: float | None = None) -> list[dict]:
+def installed_apps(*,seconds: float | None = None, include_managed: bool = False) -> list[dict]:
     """Programs from the Windows uninstall registry, with the folder each one lives in."""
     try:
         import winreg
@@ -73,12 +73,12 @@ def installed_apps(*,seconds: float | None = None) -> list[dict]:
                 except OSError:
                     continue
                 name = values.get("DisplayName")
-                if not name or values.get("SystemComponent") == 1:
+                if not name or (not include_managed and values.get("SystemComponent") == 1):
                     continue
                 location = str(values.get("InstallLocation") or "").strip().strip('"')
                 registered_location=ntpath.normpath(location) if location else None
+                icon = re.sub(r",\s*-?\d+$", "", str(values.get("DisplayIcon") or "")).strip().strip('"')
                 if not location:
-                    icon = str(values.get("DisplayIcon") or "").split(",")[0].strip().strip('"')
                     location = ntpath.dirname(icon) if icon.lower().endswith(".exe") else ""
                 uninstaller = str(values.get("UninstallString") or values.get("QuietUninstallString") or "").strip()
                 if location:
@@ -108,13 +108,18 @@ def installed_apps(*,seconds: float | None = None) -> list[dict]:
                 installed = str(values.get("InstallDate") or "")
                 if len(installed) == 8 and installed.isdigit():
                     installed = f"{installed[:4]}-{installed[4:6]}-{installed[6:]}"
-                apps[folded.rstrip("\\")] = {
+                identity = folded.rstrip("\\")
+                if include_managed:
+                    identity += "\0" + str(name).casefold()
+                apps[identity] = {
                     "name": str(name), "publisher": values.get("Publisher"), "version": values.get("DisplayVersion"),
                     "installed": installed or None, "location": ntpath.normpath(location),
                     "registry_size": format_bytes(int(size) * 1024) if isinstance(size, int) else None,
                     "estimated_bytes": int(size) * 1024 if isinstance(size, int) else 0,
                     "uninstall_string": uninstaller,
                     "registered_location":registered_location,
+                    "display_icon":icon,
+                    "description":str(values.get("Comments") or "").strip(),
                     "location_basis":"InstallLocation" if registered_location else "DisplayIcon inference",
                     "no_remove":bool(values.get('NoRemove')),
                     "child_or_update":bool(values.get('ParentKeyName') or values.get('ReleaseType')),

@@ -662,25 +662,22 @@ class ConversationTests(unittest.TestCase):
 
 
 class DeadlineTests(unittest.TestCase):
-    def test_slow_stream_is_disconnected_at_total_deadline(self):
-        disconnected=threading.Event()
+    def test_active_stream_can_finish_past_the_start_deadline(self):
         class Handler(BaseHTTPRequestHandler):
             def log_message(self,*args):pass
             def do_POST(self):
                 self.rfile.read(int(self.headers['Content-Length']))
                 self.send_response(200);self.end_headers()
-                try:
-                    for _ in range(50):
-                        self.wfile.write(b'{"message":{"content":"x"},"done":false}\n');self.wfile.flush();time.sleep(.02)
-                except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):disconnected.set()
+                self.wfile.write(b'{"message":{"content":"x"},"done":false}\n')
+                self.wfile.flush()
+                time.sleep(.24)
+                self.wfile.write(b'{"message":{"content":"y"},"done":true}\n')
         server=HTTPServer(('127.0.0.1',0),Handler)
         worker=threading.Thread(target=lambda:server.serve_forever(poll_interval=.01),daemon=True);worker.start()
         try:
             with patch('sage.services.local_ai.OLLAMA_CHAT_URL',f'http://127.0.0.1:{server.server_port}/api/chat'):
-                start=time.monotonic()
-                with self.assertRaises(RuntimeError):OllamaClient().chat([],timeout_seconds=.12)
-                self.assertLess(time.monotonic()-start,.6)
-            self.assertTrue(disconnected.wait(.5))
+                response = OllamaClient().chat([], timeout_seconds=.12)
+            self.assertEqual(response["content"], "xy")
         finally:server.shutdown();server.server_close();worker.join(1)
 
 
