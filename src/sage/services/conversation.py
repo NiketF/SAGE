@@ -546,6 +546,8 @@ class DriveAssistant:
         self._contents_review = (self.result, area, report)
         if 'error' in report:
             return review_text(report)
+        if report.get('all_protected'):
+            return review_text(report)
         if report['target']['kind'] != 'drive':
             report['hierarchy'] = self.evidence.explanation_hierarchy(
                 report['target']['path'], complete=False if contents else None, cancelled=self._reply_cancelled.is_set)
@@ -572,8 +574,10 @@ class DriveAssistant:
                 self._set_review_page_action(report)
             else:
                 self.reply_actions = [{'label': 'Show deletion details', 'question': 'show deletion details'}]
-            if not contents or report['target']['kind'] == 'folder':
+            if not contents or (report['target']['kind'] == 'folder' and not report.get('all_protected')):
                 rows = report['items'] if contents else [report['target']]
+                if contents:
+                    rows = [row for row in rows if row['verdict'] != 'Keep' and not row['personal_data']]
                 self.last_links.extend(service_location_links(rows))
         return brief_review(report, contents=contents, explanation=explanation,
                             option_page=removal_option_page(options, limit=None if report.get('all_entries') else REMOVAL_PAGE_SIZE))
@@ -676,7 +680,8 @@ class DriveAssistant:
             if contents and review is not None:
                 review.update(
                     removal_options=removal_options([], [], review.pop('ranked_cleanup', []),
-                                                    protected_paths=review.pop('ranked_protected_paths', [])),
+                                                    protected_paths=review.pop('ranked_protected_paths', []),
+                                                    reviewed_items=review['items']),
                     removal_offset=0,
                 )
             lead = 'Use Windows Storage cleanup for the contents.' if contents else 'Keep this Windows system item.'
@@ -744,6 +749,7 @@ class DriveAssistant:
         options = removal_options(
             apps, cleanup, review.pop('ranked_cleanup', []) if review is not None else (),
             protected_paths=review.pop('ranked_protected_paths', []) if review is not None else (),
+            reviewed_items=review['items'] if review is not None else (),
         )
         if review is not None:
             review.update(removal_options=options, removal_offset=0,
@@ -1916,8 +1922,8 @@ class DriveAssistant:
                 return reply
             report = current[2]
             explanation = ''
-            if explain_contents or (not contents and not report['target'].get('purpose')
-                                    and report['target']['verdict'] == 'Needs review'):
+            if not report.get('all_protected') and (explain_contents or (
+                    not contents and not report['target'].get('purpose') and report['target']['verdict'] == 'Needs review')):
                 if on_status:
                     on_status('Explaining the impact of removal…')
                 explanation = self._explain_deletion(question, report, deadline, contents=contents)

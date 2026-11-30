@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from ..platform.windows.delete_access import personal_folders, personal_storage_path, registered_service_images, windows_system_path
 from .known_folders import describe
 from .driver_protection import contains_driver_files, driver_related
-from .deletion_review import catalog_snapshot, review_service_snapshot, shared_component
+from .deletion_review import catalog_snapshot, recommendation_explanation, review_service_snapshot, shared_component
 from .cleanup import find_cleanup_suggestions, CleanupSuggestion
 from .evidence import format_bytes
 
@@ -58,20 +58,28 @@ def application_review_lines(apps):
 REMOVAL_PAGE_SIZE = 10
 
 
-def removal_options(apps, cleanup, reviewed=(), *, protected_paths=()):
+def removal_options(apps, cleanup, reviewed=(), *, protected_paths=(), reviewed_items=()):
     """Rank supported cleanup and uninstall options together by scan allocation."""
     rows = [dict(app) for app in apps if app.get('action', 'review_for_uninstall') == 'review_for_uninstall']
     rows.extend({'path': item.path, 'name': item.title, 'space': format_bytes(item.allocated),
                  'allocated': item.allocated, 'cleanup_reason': item.reason} for item in cleanup)
     unique = {ntpath.normcase(ntpath.normpath(row['path'])): row for row in rows}
+    blocked = {ntpath.normcase(ntpath.normpath(item['path'])) for item in reviewed_items
+               if item['verdict'] == 'Keep' or item.get('personal_data')}
     for item in reviewed:
         key = ntpath.normcase(ntpath.normpath(item['path']))
         row = unique.setdefault(key, {'path': item['path'], 'name': ntpath.basename(item['path'])})
-        row.update(space=item['size'], allocated=item['allocated'],
-                   review_purpose=item.get('purpose') or item['role'],
-                   review_impact=item['impact'], review_route=item['removal_route'])
-    eligible = (row for row in unique.values()
-                if not any(ScanEvidence.within(row['path'], path) or ScanEvidence.within(path, row['path'])
+        purpose, impact = recommendation_explanation(item)
+        row.update(space=item['size'], allocated=item['allocated'], review_purpose=purpose,
+                   review_impact=impact, review_route=item['removal_route'])
+    for item in reviewed_items:
+        row = unique.get(ntpath.normcase(ntpath.normpath(item['path'])))
+        if row and row.get('action') == 'review_for_uninstall' and (
+                any(description for _, description in item.get('application_details', ())) or item.get('program_evidence')):
+            row['review_purpose'], row['review_impact'] = recommendation_explanation(item)
+            row['review_route'] = item['removal_route']
+    eligible = (row for key, row in unique.items()
+                if key not in blocked and not any(ScanEvidence.within(row['path'], path) or ScanEvidence.within(path, row['path'])
                            for path in protected_paths))
     return sorted(eligible, key=lambda row: (row.get('allocated') is None,
                                              -(row.get('allocated') or 0), row['path'].casefold()))
@@ -122,7 +130,15 @@ def removal_option_page(rows, offset=0, *, limit=REMOVAL_PAGE_SIZE):
         details = ' '.join(part for part in (purpose, reason, route) if part)
         if limit is None:
             verdict = 'Review uninstall' if row.get('action') == 'review_for_uninstall' else 'Cleanup with conditions'
-            lines.append(f"**`{row['path']}` ({size})**\n**Verdict:** {verdict}\n**{row['name']}**. {details}")
+            explanation = [f"**`{row['path']}` ({size})**", f"**Verdict:** {verdict}"]
+            if purpose:
+                explanation.append(f'**Purpose:** {purpose}')
+            else:
+                explanation.append(f"**Item:** {row['name']}")
+            explanation.append(f'**Impact:** {reason}')
+            if route:
+                explanation.append(f'**Action:** {route}')
+            lines.append('\n'.join(explanation))
         else:
             lines.append(f"{index}. **{row['name']}** · `{row['path']}` ({size}). {details}")
     return lines
@@ -919,7 +935,7 @@ class ToolRegistry:
         apps = cleanup['optional_applications']
         contents = cleanup['contents_review']
         options = removal_options(apps, self.cleanup_suggestions(root, limit=None), contents.pop('ranked_cleanup', []),
-                                  protected_paths=contents.pop('ranked_protected_paths', []))
+                                  protected_paths=contents.pop('ranked_protected_paths', []), reviewed_items=contents['items'])
         contents.update(removal_options=options, removal_offset=0, separate_listing=True)
         lines.extend(removal_option_page(options))
         if not options:

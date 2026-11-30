@@ -21,6 +21,7 @@ from ..platform.windows.delete_access import (
 from .profile import version_info
 
 PAGE_SIZE = 24
+_ALL_PROTECTED = 'All files and subfolders found in this folder’s hierarchy are protected by SAGE’s cleanup policy.'
 _PROJECT_MARKERS = {
     'pyproject.toml': ('Python project', 'Python tools use this file for project settings and build configuration.'),
     'requirements.txt': ('Python dependency setup', 'This file usually lists the packages a Python environment needs.'),
@@ -366,9 +367,9 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
             if not path or driver_related(path, vendor_hints=False):
                 continue
             info = executable_metadata(path)
-            description = ' '.join((info.get('FileDescription') or info.get('ProductName') or '').split())[:160]
+            description = ' '.join((info.get('FileDescription') or '').split())[:160]
             if description and description.casefold() != record.name.casefold():
-                return {'name': record.name, 'description': description}
+                return {'name': record.name, 'description': description, 'product': info.get('ProductName') or ''}
             checked += 1
             if checked == 2:
                 break
@@ -429,7 +430,10 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
                 publisher = (info.get('CompanyName') or '').strip()
                 if product and publisher and not driver_related(image, product, vendor_hints=False):
                     software_products.add(product)
-                    software_services.append({'path': image, 'name': name})
+                    software_services.append({
+                        'path': image, 'name': name, 'product': product,
+                        'description': ' '.join((info.get('FileDescription') or '').split())[:160],
+                    })
         if protected or software_on_secondary or (dependencies and not software_products):
             verdict = 'Keep'
         elif software_products:
@@ -553,8 +557,11 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
         direct = evidence.result.children.get(entry['frn'], ()) if not entry.get('is_reparse_point') else ()
         examples = [child_records[frn].name + ('\\' if child_records[frn].is_directory else '')
                     for frn in direct[:4] if frn in child_records and frn not in evidence.result.unresolved_frns]
-        program = (sampled_program(entry) if all_entries and application_area and direct and verdict == 'Needs review'
-                   and not (owners or nested_apps or software_services or personal_data) else None)
+        app_details = tuple((app['name'], ' '.join((app.get('description') or '').split())[:180])
+                            for app in (exact_apps or nested_apps[:3]))
+        program = (sampled_program(entry) if all_entries and (application_area or exact_apps) and direct
+                   and verdict != 'Keep' and not software_services and not personal_data
+                   and not any(description for _, description in app_details) else None)
         return {'path': path, 'kind': entry['kind'], 'size': entry.get('allocated_display', 'pending'),
                 'status': status, 'verdict': verdict, 'removal_route': route, 'contents_only': contents_only,
                 'role': purpose or role, 'purpose': purpose, 'impact': impact,
@@ -562,7 +569,7 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
                 'software_review': bool(software_products), 'personal_data': personal_data,
                 'software_services': software_services[:3],
                 'contents_examples': examples, 'contents_count': len(direct),
-                'registered_children': [app['name'] for app in nested_apps[:3]],
+                'application_details': app_details,
                 'program_evidence': program,
                 'installed_owner': {'name': owners[0]['name'], 'path': owners[0]['location']} if owners else None,
                 'read_only': True}
@@ -594,12 +601,13 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
     if all_entries:
         limit = len(children)
     rows = []
+    checked = {}
     unresolved = 0
     page_end = offset
     scan_limit = limit * 4 if exclude_kept else limit
     for frn in children[offset:offset + scan_limit]:
         page_end += 1
-        if frn not in records:
+        if frn not in records or frn in evidence.result.unresolved_frns:
             unresolved += 1
             continue
         entry = evidence._entry(records[frn])
@@ -607,13 +615,36 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
             unresolved += 1
         else:
             row = explain(entry)
+            checked[frn] = row['verdict']
             if not exclude_kept or (row['verdict'] != 'Keep' and not row['personal_data']):
                 rows.append(row)
                 if len(rows) == limit:
                     break
     next_offset = page_end if page_end < len(children) else None
+    all_protected = False
+    if (all_entries and item['kind'] == 'folder' and children and offset == 0
+            and next_offset is None and not unresolved and not evidence.result.skipped_records
+            and all(verdict == 'Keep' for verdict in checked.values())):
+        pending = list(children)
+        visited = {item['frn']}
+        while pending:
+            frn = pending.pop()
+            record = records.get(frn)
+            if (frn in visited or record is None or frn in evidence.result.unresolved_frns
+                    or record.attributes & 0x400):
+                break
+            visited.add(frn)
+            if frn not in checked or changes:
+                entry = evidence._entry(record)
+                if ('error' in entry or (changes and changes.affected(entry['path']))
+                        or (frn not in checked and explain(entry)['verdict'] != 'Keep')):
+                    break
+            if record.is_directory:
+                pending.extend(evidence.result.children.get(frn, ()))
+        else:
+            all_protected = True
     ranked = []
-    if include_ranked:
+    if include_ranked and not all_protected:
         for frn, path in _cleanup_route_locations(evidence):
             if (not within(path, item['path']) or (changes and changes.affected(path))
                     or any(within(path, row['path']) for row in catalog)):
@@ -629,6 +660,7 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
             **({'ranked_protected_paths': [row['path'] for row in catalog]} if include_ranked else {}),
             'offset': offset, 'next_offset': next_offset, 'direct_count': len(children),
             'all_entries': all_entries,
+            'all_protected': all_protected,
             'page_end': min(page_end, len(children)), 'exclude_kept': exclude_kept,
             'skipped_scan_records': evidence.result.skipped_records,
             'unverified_catalog_paths': unverified_catalog,
@@ -652,6 +684,8 @@ def brief_review(report, *, contents=False, explanation='', option_page=()):
     """Lead with a plain-language answer and leave scan detail to the full review."""
     target = report['target']
     if contents:
+        if report.get('all_protected'):
+            return f"**No cleanup suggestions for `{target['path']}`.** {_ALL_PROTECTED}"
         options = report.get('removal_options', [])
         candidates = [row for row in report['items'] if row['verdict'] == 'Removable with conditions']
         route = target['removal_route']
@@ -674,7 +708,8 @@ def brief_review(report, *, contents=False, explanation='', option_page=()):
                 lines.append('**Remaining entries to review**')
                 lines.extend(_entry_review_text(row) for row in remaining)
             elif not options and not candidates:
-                lines.append('No additional entries qualified for review in the retained scan.')
+                lines.append('No additional direct entries qualified for review in the retained scan. '
+                             'You can ask about a specific subfolder to review its contents.')
             excluded = sum(row['verdict'] == 'Keep' or row['personal_data'] for row in report['items'])
             if excluded:
                 lines.append(f'Excluded {excluded:,} protected or personal entries from these suggestions.')
@@ -689,16 +724,15 @@ def brief_review(report, *, contents=False, explanation='', option_page=()):
             lines.append(f'The scan found {count:,} direct {entries}. Use **Show folder review** to see each '
                          'entry and why it is kept, needs review, or has a supported removal route.')
             if target['kind'] == 'folder':
-                software = [row for row in report['items'] if row['software_review']][:3]
+                software = [row for row in report['items'] if row['software_review'] and row['verdict'] != 'Keep'][:3]
                 if software:
                     lines.append('**Optional software to review**')
-                    lines.extend(f"- `{row['path']}` (disk allocation: {row['size']}). {row['role']} {row['impact']} "
-                                 f"{row['removal_route'] or ''}".rstrip() for row in software)
+                    lines.extend(_entry_review_text(row) for row in software)
                 pending = [row for row in report['items'] if row['verdict'] == 'Needs review'
                            and not row['software_review'] and not row['personal_data']][:3]
                 if pending:
                     lines.append('**Other entries that need review**')
-                    lines.extend(f"- `{ntpath.basename(row['path'])}`. {row['role']} {row['impact']}" for row in pending)
+                    lines.extend(_entry_review_text(row) for row in pending)
                 lines.append('Use **Show remaining entries** for the list with entries marked Keep excluded. '
                              'Review entries explain the impact before you decide whether to remove software.')
         if not options:
@@ -738,20 +772,68 @@ def _entry_review_text(row):
         entries = 'entry' if row['contents_count'] == 1 else 'entries'
         lines.append(f"**Inside:** {row['contents_count']:,} direct {entries}, including "
                      + ', '.join(f'`{name}`' for name in names) + '.')
-    apps = row.get('registered_children', ())
-    program = row.get('program_evidence')
-    role = ('Contains registered software: ' + ', '.join(apps) + '.' if apps else row['role'])
+    role, impact = recommendation_explanation(row)
     if not (names and role.startswith('Folder containing')):
         lines.append(f'**Purpose:** {role}')
-    if program:
-        lines.append(f"**Program evidence:** `{program['name']}` reports “{program['description']}” in its Windows file metadata.")
-    if apps and row['verdict'] == 'Needs review':
-        lines.append('**Impact:** Deleting this parent folder can break the listed installations. Check the individual app you want to remove.')
-    else:
-        lines.append(f"**Impact:** {row['impact']}")
+    lines.append(f"**Impact:** {impact}")
     if row['removal_route']:
         lines.append(f"**Action:** {row['removal_route']}")
+    elif row.get('software_services') and row['verdict'] != 'Keep':
+        lines.append('**Action:** Check the owning app’s removal instructions. An uninstall route was not verified here.')
     return '\n'.join(lines)
+
+
+def recommendation_explanation(row):
+    """Explain the observed product or service while preserving the policy verdict."""
+    if row['verdict'] == 'Keep' or row.get('purpose') or row.get('contents_only'):
+        return row['role'], row['impact']
+    services = row.get('software_services', ())
+    if services:
+        purposes, effects = [], []
+        for service in services:
+            name, product, description = service['name'], service['product'], service['description']
+            if description and description.casefold() not in {name.casefold(), product.casefold()}:
+                purposes.append(f'{name} is a service for {product}. Its executable description is “{description}”.')
+                if re.search(r'\b(?:updat(?:e|es|er|ing)|patch(?:es|ing)?)\b', description, re.I):
+                    effects.append(f'{product} may stop receiving updates through {name}.')
+                elif re.search(r'\b(?:sync|synchroniz\w*|synchronis\w*)\b', description, re.I):
+                    effects.append(f'{product} may stop synchronizing data through {name}. '
+                                   f'The service describes this work as “{description}”.')
+                elif re.search(r'\bbackups?\b', description, re.I):
+                    effects.append(f'{product} may stop making backups through {name}.')
+                else:
+                    effects.append(f'Removing these files could stop {name} from providing that function in {product}.')
+            else:
+                purposes.append(f'{name} is a service for {product}. Its specific function could not be verified.')
+                effects.append(f'{product} could lose access to {name}.')
+        return ' '.join(purposes), ' '.join(effects) + ' Windows may still try to start the service.'
+    apps = row.get('application_details', ())
+    program = row.get('program_evidence')
+    if apps and any(description for _, description in apps):
+        purposes = [f'{name} — {description.rstrip(".")}.' if description else
+                    f'{name} is installed here. Its function is unverified.' for name, description in apps]
+        affected = ', '.join(name for name, _ in apps)
+        functions = ', '.join(f'“{description.rstrip(".")}” in {name}' for name, description in apps if description)
+        impact = f'Deleting this folder can stop {affected} from working. You could lose access to {functions}.'
+        if len(apps) == 1 and row.get('removal_route'):
+            impact = f'Uninstalling {affected} removes this capability from the PC: {functions}.'
+        return ' '.join(purposes), impact
+    if program:
+        product = program.get('product') or (apps[0][0] if len(apps) == 1 else '')
+        owner = f' in {product}' if product else ''
+        description = program['description']
+        return (f"`{program['name']}`{owner} is described by Windows file metadata as “{description}”.",
+                f"Deleting this item can stop `{program['name']}` and interrupt its “{description}” function.")
+    if apps:
+        names = ', '.join(name for name, _ in apps)
+        return (f'{names} uses this location. The scan could not identify which features it stores here.',
+                f'Deleting these files can stop {names} from working. Review the individual app before removal.')
+    names = row.get('contents_examples', ())
+    if names and row['role'].startswith(('Folder containing', 'This folder is in an application install area')):
+        entries = ', '.join(f'`{name}`' for name in names)
+        return ('The scan could not confirm this folder’s purpose.',
+                f'Deleting the folder removes entries including {entries}. Their owner and dependencies are unverified.')
+    return row['role'], row['impact']
 
 
 def review_text(report):
@@ -761,6 +843,8 @@ def review_text(report):
     heading = '**Remaining entries and removal impact**' if filtered else '**Contents and deletion impact review**'
     lines = [heading,
              'Entries are ordered by measured disk space, largest first. These verdicts describe impact and cleanup routes. This review does not check Windows delete access.']
+    if report.get('all_protected'):
+        lines.append(_ALL_PROTECTED)
     if filtered:
         lines.append(f"Folder: `{report['target']['path']}`")
         lines.append('Protected entries and personal storage are excluded. Review the impact and management route before removing software.')
