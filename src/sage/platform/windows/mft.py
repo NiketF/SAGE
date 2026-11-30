@@ -24,6 +24,7 @@ from ...config import (
 from ...models import FileRecord
 
 FSCTL_GET_NTFS_VOLUME_DATA = 0x00090064
+FSCTL_GET_NTFS_FILE_RECORD = 0x00090068
 GENERIC_READ = 0x80000000
 FILE_SHARE_READ = 0x00000001
 FILE_SHARE_WRITE = 0x00000002
@@ -356,10 +357,14 @@ def _read_at(kernel32, handle: int, offset: int, size: int, sector: int) -> byte
     data = bytearray(aligned_size)
     buf = (ctypes.c_char * aligned_size).from_buffer(data)
     if not kernel32.SetFilePointerEx(handle, aligned_off, None, FILE_BEGIN):
-        raise ctypes.WinError(ctypes.get_last_error())
+        error = ctypes.WinError(ctypes.get_last_error())
+        error.winapi = 'SetFilePointerEx'
+        raise error
     read = wintypes.DWORD()
     if not kernel32.ReadFile(handle, buf, aligned_size, ctypes.byref(read), None):
-        raise ctypes.WinError(ctypes.get_last_error())
+        error = ctypes.WinError(ctypes.get_last_error())
+        error.winapi = 'ReadFile'
+        raise error
     del buf  # Release the exported buffer before any resize.
     start = offset - aligned_off
     usable = min(size, max(0, read.value - start))
@@ -367,6 +372,38 @@ def _read_at(kernel32, handle: int, offset: int, size: int, sector: int) -> byte
         return data[start:start + usable]
     del data[usable:]
     return data
+
+
+def _ntfs_file_records(kernel32, handle, record_size, valid, cancelled):
+    """Read live NTFS records by descending record number through DeviceIoControl."""
+    requested = (valid - 1) // record_size
+    output = ctypes.create_string_buffer(15 + record_size)
+    received = wintypes.DWORD()
+    reference = ctypes.c_uint64()
+    while requested >= 0:
+        if cancelled and cancelled():
+            raise InterruptedError("MFT scan cancelled.")
+        reference.value = requested
+        if not kernel32.DeviceIoControl(handle, FSCTL_GET_NTFS_FILE_RECORD, ctypes.byref(reference),
+                                       ctypes.sizeof(reference), output, len(output), ctypes.byref(received), None):
+            error = ctypes.WinError(ctypes.get_last_error())
+            error.winapi = 'FSCTL_GET_NTFS_FILE_RECORD'
+            raise error
+        frn, length = struct.unpack_from('<QI', output)
+        ordinal = frn & NTFS_RECORD_NUMBER_MASK
+        if ordinal > requested or length != record_size or received.value < 12 + length:
+            raise OSError('Windows returned an incomplete or out-of-order NTFS record.')
+        yield ordinal, bytearray(output[12:12 + length])
+        requested = ordinal - 1
+
+
+def _record_from_ntfs_is_fixed(record):
+    """Recognize a record whose sector trailers were already restored by NTFS."""
+    offset, count = struct.unpack_from('<HH', record, 4)
+    if count != len(record) // 512 + 1 or not 8 <= offset <= 510 - 2 * count:
+        return False
+    return all(record[i * 512 - 2:i * 512] == record[offset + 2 * i:offset + 2 * i + 2]
+               for i in range(1, count))
 
 
 def _read_mft_run(kernel32, handle, offset, remaining, sector, cancelled, timings, reader=None):
@@ -497,30 +534,35 @@ def enumerate_mft(
             timings.update(mft_valid_bytes=valid, mft_record_bytes=record_size,
                            mft_bytes_read=0, mft_read_calls=0)
         read_started = time.perf_counter()
-        first = _read_at(
-            kernel32,
-            handle,
-            geometry.MftStartLcn * cluster,
-            record_size,
-            sector,
-        )
+        try:
+            first = _read_at(kernel32, handle, geometry.MftStartLcn * cluster, record_size, sector)
+        except OSError as error:
+            if getattr(error, 'winerror', None) != 50 or getattr(error, 'winapi', None) != 'ReadFile':
+                raise
+            use_file_records = True
+            runs = ()
+            if timings is not None:
+                timings.update(raw_read_winerror=50, parser_backend='python', parser_optimization_version=None)
+        else:
+            use_file_records = False
+            if timings is not None:
+                timings['mft_read_seconds'] += time.perf_counter() - read_started
+                timings['mft_bytes_read'] += len(first)
+                timings['mft_read_calls'] += 1
+            if len(first) < record_size:
+                raise OSError("Could not read $MFT record 0.")
+            parse_started = time.perf_counter()
+            runs = _mft_data_runs(bytearray(first))
+            if timings is not None:
+                timings['record_parsing_seconds'] += time.perf_counter() - parse_started
+                timings['mft_data_runs'] = len(runs)
+            if sum(count for _lcn, count in runs) * cluster < valid:
+                raise OSError("$MFT requires additional mapping records; refusing an incomplete scan.")
+            if read_ahead == 'on' or read_ahead == 'auto' and valid >= 2 * MFT_BUFFER_SIZE:
+                reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix='sage-mft-read')
         if timings is not None:
-            timings['mft_read_seconds'] += time.perf_counter() - read_started
-            timings['mft_bytes_read'] += len(first)
-            timings['mft_read_calls'] += 1
-        if len(first) < record_size:
-            raise OSError("Could not read $MFT record 0.")
-        parse_started = time.perf_counter()
-        runs = _mft_data_runs(bytearray(first))
-        if timings is not None:
-            timings['record_parsing_seconds'] += time.perf_counter() - parse_started
-            timings['mft_data_runs'] = len(runs)
-        if sum(count for _lcn, count in runs) * cluster < valid:
-            raise OSError("$MFT requires additional mapping records; refusing an incomplete scan.")
-        if read_ahead == 'on' or read_ahead == 'auto' and valid >= 2 * MFT_BUFFER_SIZE:
-            reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix='sage-mft-read')
-        if timings is not None:
-            timings['read_pipeline'] = 'one_block_ahead' if reader is not None else 'sequential'
+            timings['read_pipeline'] = ('ntfs_file_records' if use_file_records else
+                                        'one_block_ahead' if reader is not None else 'sequential')
         if progress:
             progress(0)
         if progress_details:
@@ -532,12 +574,12 @@ def enumerate_mft(
         record_index = 0
         bytes_seen = 0
 
-        def consume_pending() -> None:
+        def consume_pending(*, fixed=False) -> None:
             nonlocal last_reported, record_index, skipped
             parse_started = time.perf_counter()
             usable = len(pending) - (len(pending) % record_size)
             rec_off = 0
-            if batch_parser is not None:
+            if batch_parser is not None and not use_file_records:
                 skipped += batch_parser(pending, record_size, record_index, records,
                                         record_details, extensions, FileRecord, attribute_values)
                 record_index += usable // record_size
@@ -549,7 +591,7 @@ def enumerate_mft(
                         record_index += 1
                         rec_off += record_size
                         continue
-                    if apply_mft_fixup(pending, rec_off, record_size):
+                    if fixed or apply_mft_fixup(pending, rec_off, record_size):
                         details = {}
                         parsed = parse_mft_file_record(
                             memoryview(pending)[rec_off : rec_off + record_size], details
@@ -594,6 +636,18 @@ def enumerate_mft(
                 if progress_details:
                     progress_details(len(records), fraction)
                 last_reported = len(records)
+
+        if use_file_records:
+            read_started = time.perf_counter()
+            for ordinal, pending in _ntfs_file_records(kernel32, handle, record_size, valid, cancelled):
+                if timings is not None:
+                    timings['mft_read_seconds'] += time.perf_counter() - read_started
+                    timings['mft_read_calls'] += 1
+                    timings['mft_bytes_read'] += len(pending)
+                record_index = ordinal
+                bytes_seen = valid - ordinal * record_size
+                consume_pending(fixed=_record_from_ntfs_is_fixed(pending))
+                read_started = time.perf_counter()
 
         for lcn, cluster_count in runs:
             if cancelled and cancelled():

@@ -1,6 +1,8 @@
 # Testing the SAGE workflow
 
-Launch SAGE normally with `python run_sage.py` from the project folder. The main composer is automatic; there is no Task dropdown. Wait for local AI startup to complete when comparing warm response times.
+Launch SAGE normally with `python run_sage.py` from the project folder. Qt is the default desktop app. The main composer is automatic; there is no Task dropdown. Wait for local AI startup to complete when comparing warm response times.
+
+Run the isolated Qt smoke checks with `python -m unittest discover -s tests -p "test_qt*.py"`. These run Qt offscreen and use synthetic records. They do not request administrator access or start a native drive scan.
 
 ## Real C-drive acceptance — required before deployment
 
@@ -22,7 +24,7 @@ Launch SAGE normally with `python run_sage.py` from the project folder. The main
 
 ## Reproducible developer live check
 
-`pythonw scripts/verify_live_workflow.py` opens the actual SAGE GUI with clearly labelled controlled C: metadata, a temporary index and the real local AI. It drives the composer, Ask, assessment, choice, pagination and Stop controls through the Tk event loop. It performs no file deletion/move operations. Repository test-data helpers must be present.
+`pythonw scripts/verify_live_workflow.py` is a historical Tk compatibility check. It opens the old view with controlled C: metadata, a temporary index and the real local AI. It drives the composer, Ask, assessment, choice, pagination and Stop controls through the Tk event loop. It performs no file deletion/move operations. Repository test-data helpers must be present.
 
 Results go to `%TEMP%/sage-live-workflow-checks/`. This is a live UI integration check, not an OS-level mouse/keyboard acceptance test or a privileged real C-drive scan. The Windows capture controller timed out in this session, so screenshots/manual visual acceptance were not established.
 

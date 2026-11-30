@@ -353,7 +353,7 @@ class AssistantPanel(ttk.Frame):
         self.target_text.set(target or '')
         for child in self.reply_actions.winfo_children():child.destroy()
         for index,action in enumerate(actions[:8]):
-            label=action['label'] if action['question']=='show more' else f"Choose {action['question']}"
+            label=action['label'] if action['question'].startswith('show ') else f"Choose {action['question']}"
             ttk.Button(self.reply_actions,text=label,command=lambda q=action['question']:self._submit_action(q,workflow='next' if q=='show more' else 'auto')).grid(
                 row=index//4,column=index%4,padx=(0,4),pady=2,sticky='w')
 
@@ -419,6 +419,7 @@ class AssistantPanel(ttk.Frame):
 
     def add_open_buttons(self, links: list[dict], on_open: Callable[[str], None]) -> None:
         """Open the Windows Settings page the reply named."""
+        links = [link for link in links if "target" in link]
         if not links:
             return
         self.transcript.configure(state="normal")

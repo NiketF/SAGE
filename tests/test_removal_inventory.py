@@ -5,7 +5,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import ANY, patch
+from unittest.mock import patch
 
 from sage.models import FileRecord, VolumeInfo
 from sage.services.cleanup import CleanupSuggestion
@@ -118,10 +118,12 @@ class RemovalInventoryTests(unittest.TestCase):
                  *args, **kwargs, apps=[], packages=[], personal=(), probe_path=allow,
                  dependencies=lambda _: ([], True))):
             answer = assistant.ask(r'Can I delete "E:\Games\Portable"?')
-        self.assertIn("safety is unconfirmed", answer)
-        self.assertIn("Software launched from here may stop working", answer)
+        self.assertTrue(answer.startswith("**No, I can't recommend deleting it yet.**"))
         self.assertIn('stop the game from opening through that launcher', answer)
         self.assertEqual(assistant.last_timings["model_calls"], 2)
+        details = assistant.ask('show deletion details')
+        self.assertIn("safety is unconfirmed", details)
+        self.assertIn("Software launched from here may stop working", details)
 
     def test_typo_in_cleanup_inventory_uses_the_verified_folder(self):
         prompt = r"what can i deelete in C:\Program Files"
@@ -147,11 +149,18 @@ class RemovalInventoryTests(unittest.TestCase):
                     for name in ("Editor", "Device")]
             with patch.object(assistant.evidence, "_installed_applications", return_value=apps), \
                  patch("sage.services.tool_registry.registered_service_images",
+                       return_value=([(drive + r"\Vendor\Device\core.sys", "DeviceService")], True)), \
+                 patch("sage.services.deletion_review.registered_service_images",
                        return_value=([(drive + r"\Vendor\Device\core.sys", "DeviceService")], True)):
                 reply = assistant.ask(f"What could go from {drive}\\Vendor?")
-            self.assertIn("**Editor**", reply)
-            self.assertIn("**Keep Device in place.**", reply)
-            self.assertIn("DeviceService", reply)
+                details = assistant.ask("show folder review")
+            if drive == "C:":
+                self.assertIn("**Editor**", reply)
+            else:
+                self.assertNotIn("**Editor**", reply)
+                self.assertIn("installed software", details)
+            self.assertNotIn("DeviceService", reply)
+            self.assertIn("DeviceService", details)
             self.assertFalse(assistant.last_suggestions)
 
     def test_missing_install_location_requires_two_matching_scanned_programs(self):
@@ -214,7 +223,7 @@ class RemovalInventoryTests(unittest.TestCase):
             raise RuntimeError('The local model timed out.')
         assistant = DriveAssistant(scan({"Program Files/Tool/a.exe": 20}, drive="C:"),
                                    OllamaClient(transport=timeout))
-        for selection, expected in (("1", "Keep this folder"), ("Review cleanup inside", "Removal options inside")):
+        for selection, expected in (("1", "No. Keep this in place."), ("Review cleanup inside", "No, I found no verified removal option here.")):
             reply = assistant.ask(r"What can I deelete in C:\Program Files?")
             self.assertIn("Choose 1", reply)
             self.assertEqual(len(assistant.reply_actions), 2)
@@ -398,8 +407,8 @@ class RemovalInventoryTests(unittest.TestCase):
                  patch.object(assistant.tools, "_optional_applications", return_value=apps) as app_query, \
                  patch.object(assistant.tools, "cleanup_suggestions", return_value=cleanup):
                 reply = assistant.ask(prompt)
-                app_query.assert_called_once_with(r"E:\Apps", None, applications=ANY)
-                self.assertIn("Editor", reply)
+                app_query.assert_not_called()
+                self.assertNotIn("**Editor**", reply)
                 self.assertIn("App cache", reply)
                 self.assertEqual(assistant.last_suggestions, [])
 
@@ -426,6 +435,9 @@ class RemovalInventoryTests(unittest.TestCase):
                     with patch.object(assistant.evidence, "_installed_applications", return_value=records) as query:
                         reply = assistant.ask(f'Which things here could I get rid of in "{scope}"?')
                     query.assert_called_once_with(full=True)
+                    self.assertTrue(reply.startswith('**Yes, there are options to review.**'))
+                    if any(action['question'] == 'show more cleanup candidates' for action in assistant.reply_actions):
+                        reply += assistant.ask('show more cleanup candidates')
                     for number in listed:
                         self.assertIn(f"**ReviewApp{number}**", reply)
                     for number in omitted:
@@ -449,7 +461,7 @@ class RemovalInventoryTests(unittest.TestCase):
         with patch.dict("os.environ", {"SystemRoot": r"C:\Windows"}):
             for prompt, goal, expected in (
                 (r"What can I clear out of C:\Windows?", "cleanup_inventory", "Use Windows Storage cleanup for the contents"),
-                (r"Can I deelete C:\Windows?", "remove_item", "Keep this Windows system item"),
+                (r"Can I deelete C:\Windows?", "remove_item", "No. Keep this in place."),
                 (r"Can I get rid of C:\$RECYCLE.BIN?", "remove_item", "Keep the Recycle Bin folder"),
             ):
                 with self.subTest(prompt=prompt):

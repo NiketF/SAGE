@@ -46,6 +46,31 @@ def cleanup_scan():
 
 
 class CleanupSuggestionTests(unittest.TestCase):
+    def test_secondary_scope_keeps_clean_cache_and_excludes_programs_and_registered_services(self):
+        from unittest.mock import patch
+        from sage.services.conversation import DriveAssistant
+        from test_removal_inventory import scan
+
+        names = {
+            'Users/Clean/AppData/Local/Temp/cache.bin': 64 * MB,
+            'Users/Program/AppData/Local/Temp/worker.exe': 256 * MB,
+            'Users/Service/AppData/Local/Temp/background.dat': 128 * MB,
+            'Users/Registered/AppData/Local/Temp/data.bin': 192 * MB,
+        }
+        result = scan(names, drive='E:')
+        assistant = DriveAssistant(result)
+        service = (r'E:\Users\Service\AppData\Local\Temp\background.dat', 'ExampleService')
+        app = {'location': r'E:\Users\Registered\AppData\Local\Temp'}
+        with patch.dict(os.environ, {'SystemRoot': r'C:\Windows'}), \
+             patch.object(assistant.evidence, '_installed_applications', return_value=[app]), \
+             patch('sage.services.deletion_review.registered_service_images', return_value=([service], True)) as read:
+            root = assistant.tools.cleanup_suggestions()
+            scoped = assistant.tools.cleanup_suggestions(r'E:\Users', limit=1)
+            assistant.tools.cleanup_suggestions(r'E:\Users', limit=8)
+        self.assertEqual([item.path for item in root], [r'E:\Users\Clean\AppData\Local\Temp'])
+        self.assertEqual(scoped, root)
+        read.assert_called_once()
+
     def test_large_candidates_stay_ranked_without_nested_or_unrelated_entries(self):
         result = cleanup_scan()
         gb = 1024 ** 3
@@ -60,14 +85,10 @@ class CleanupSuggestionTests(unittest.TestCase):
         suggestions = find_cleanup_suggestions(result)
         self.assertEqual([s.path for s in suggestions], [
             r'C:\Users\hp\AppData\Local\Temp',
-            r'C:\Users\hp\Downloads\LARGE.MSI',
             r'C:\Users\hp\AppData\Local\Google\Chrome\User Data\Default\Cache',
-            r'C:\Users\hp\Projects\site\node_modules',
-            r'C:\Users\hp\Downloads\tool-setup.exe'])
+            r'C:\Users\hp\Projects\site\node_modules'])
         self.assertEqual([s.allocated for s in suggestions],
                          sorted((s.allocated for s in suggestions), reverse=True))
-        self.assertEqual(suggestions[1].allocated, 50*gb)
-        self.assertFalse(suggestions[1].contents_only)
         self.assertTrue(suggestions[0].contents_only)
 
     def test_size_threshold_and_result_limit_remain_unchanged(self):
@@ -85,7 +106,6 @@ class CleanupSuggestionTests(unittest.TestCase):
             "C:\\Users\\hp\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache",
             "C:\\Users\\hp\\Projects\\site\\node_modules",
             "C:\\Users\\hp\\AppData\\Local\\Temp",
-            "C:\\Users\\hp\\Downloads\\tool-setup.exe",
         ])
         self.assertTrue(suggestions[0].contents_only)
         self.assertFalse(suggestions[1].contents_only)
@@ -114,7 +134,7 @@ class CleanupSuggestionTests(unittest.TestCase):
         assistant = ConversationAssistant(cleanup_scan(), OllamaClient(transport=forbidden))
         answer = assistant.answer("I want to clear some space in c drive, which files are safe to delete")
         self.assertIn("Review these", answer)
-        self.assertEqual(len(assistant.last_suggestions), 4)
+        self.assertEqual(len(assistant.last_suggestions), 3)
 
     def test_active_windows_cache_is_referred_to_windows_cleanup(self):
         def forbidden(_payload):
@@ -170,25 +190,16 @@ class ScopedQuestionTests(unittest.TestCase):
 
     def test_quoted_suggestion_ignores_protected_tree_selection(self):
         assistant, payloads = self._assistant()
-        quote = "2. 250.0 MB C:\\Users\\hp\\Downloads\\tool-setup.exe Executable or disk image in Downloads."
+        quote = r"2. 750 MB C:\Users\hp\AppData\Local\Google\Chrome\User Data\Default\Cache Browser cache."
         answer = assistant.answer("Is this really safe to delete?", ("C:\\Program Files",), quoted=quote)
         self.assertNotIn("Do not directly delete", answer)
         context = self._context(payloads[0])
         self.assertEqual(context["selected_items"], [])
-        self.assertIn("Executable or disk image in Downloads", context["matched_items"][0]["verified_cleanup"])
+        self.assertIn("Browser cache", context["matched_items"][0]["verified_cleanup"])
 
-    def test_every_suggestion_reaches_the_model_and_escaped_paths_are_fixed(self):
-        payloads = []
-
-        def fake(payload):
-            payloads.append(payload)
-            return {"message": {"content": "C:\\\\Users\\\\hp\\\\Downloads\\\\tool-setup.exe is safe to delete."}}
-
-        assistant = ConversationAssistant(cleanup_scan(), OllamaClient(transport=fake))
-        answer = assistant.answer("is C:\\Users\\hp\\Downloads\\tool-setup.exe safe to delete?")
-        candidates = self._context(payloads[0])["cleanup_candidates"]
-        self.assertEqual(len(candidates), len(assistant.cleanup_suggestions()))
-        self.assertTrue(answer.startswith("C:\\Users\\hp\\Downloads\\tool-setup.exe"))
+    def test_downloaded_installer_is_not_a_cleanup_suggestion(self):
+        assistant, _ = self._assistant()
+        self.assertFalse(any('\\Downloads\\' in row.path for row in assistant.cleanup_suggestions()))
 
 
 class PermanentDeleteTests(unittest.TestCase):

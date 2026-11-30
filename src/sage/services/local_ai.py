@@ -346,6 +346,17 @@ class OllamaClient:
         if self._cancelled.is_set(): raise RuntimeError('The scan conversation was cancelled.')
         output_tokens=min(max_tokens,640)
         context_window,context_metrics=self._context_budget().select(messages,tools,response_format,output_tokens,self._preferred_context())
+        state = None
+        resident = False
+        if self.transport is None:
+            online, running = self._model_status()
+            state = "Online" if running is not None else "Unloaded" if online else "Offline"
+            loaded_context = (running or {}).get('context_length')
+            if loaded_context in {4096, 8192} and loaded_context >= context_window:
+                context_window = loaded_context
+                resident = True
+                context_metrics['context_profile_tokens'] = context_window
+                context_metrics['resident_context_reused'] = True
         payload = {
             "model": self.model,
             "messages": messages,
@@ -370,11 +381,9 @@ class OllamaClient:
             if self.transport:
                 response = self.transport(payload)
             else:
-                state = self._runtime_states.get(self.model)
                 if state == "Offline":
                     self._ensure_server()
-                first_wait = (OLLAMA_WARM_FIRST_OUTPUT_SECONDS if state == "Online" else
-                              OLLAMA_MODEL_LOAD_TIMEOUT_SECONDS if state in {"Unloaded", "Offline"} else None)
+                first_wait = OLLAMA_WARM_FIRST_OUTPUT_SECONDS if resident else OLLAMA_MODEL_LOAD_TIMEOUT_SECONDS
                 response = self._request(payload, receive, timeout_seconds=timeout_seconds,
                                          on_connection=self._bind_socket, first_output_wait=first_wait)
                 self._runtime_states[self.model] = "Online"

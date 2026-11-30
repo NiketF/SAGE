@@ -226,3 +226,144 @@ Real app/real local-model samples improved to roughly 7–12 seconds for the che
 
 - [x] Check cleanup against directory metadata from five local NTFS drives. Explain nested install folders and show program-file examples for unregistered software.
 - [x] Allow 180 seconds for cold preload. A local first-output probe took 115 seconds.
+
+## Native Windows acceptance started — 2026-11-28
+
+- [x] Verified E:/Niket/Projects/SAGE is on new/benchmark-27-11 at f439b0c. Eight tracked files already have local modifications; no reset, stash, checkout, commit or patch application performed.
+- [x] Preserved existing edits in C:/Users/fulad/.codex/.chatgpt-projects/g-p-6abadb17ba7c819192f5367d3eb7c995/work/sage-windows-20261128/before-local-edits.patch (69,204 bytes; SHA256 D35251B9FB844EC29D9A2263AEA46482ED807E7578102A0FF2551BF5E19046E1). Saved tasks-before.md beside it.
+- [x] Verified project virtual environment has Python 3.11 and PySide6 6.12.0. Default system Python lacks PySide6. Local Ollama responds at localhost:11434; initially no models loaded.
+- [x] Started .venv/Scripts/python.exe run_sage.py --qt --scan-timings --ai-timings. Startup log confirms both arguments and request for normal UAC elevation. Awaiting user approval; no native scan or response timings measured yet.
+- [ ] Obtain sage-cumulative-windows-test.patch. Referenced chat exposes only an old sandbox link, with no accessible attachment; local git object 8116f07 is absent. Cannot verify cumulative changes through that commit.
+- [ ] Reconcile patch with preserved local edits. Source inspection identifies a mismatch: REMOVAL_PAGE_SIZE is 16, while requested acceptance is pages of 10. Separate folder-review action also remains unverified. These are source findings, not observed UI defects.
+- [ ] Complete real C: scan, live installed-app/protection checks and live Ollama UI acceptance. Measure native scan, click-to-first-visible-answer, click-to-complete, Show more and folder review separately. Check deep Program Files, Program Files (x86), Users and ProgramData; optional app, driver/runtime, personal/synced file, Ollama model folder and target-retaining follow-ups.
+- [ ] Record actual outputs, reproduce/fix confirmed defects and retest affected behavior. No deletion or uninstall authorized or performed. Prior Linux/synthetic test counts have not been rerun or claimed as current Windows results.
+
+Current source git diff --check passed. Native app window was not yet exposed while UAC remained pending.
+
+### Windows follow-up
+
+- [x] User approved UAC. SAGE 0.6.0 opened elevated with both timing flags, and the drive picker showed C: Windows.
+- [x] The app reached Local AI: Online with live Ollama and qwen3.5:4b. A cold startup sample measured 51.640 s through warmup, 48.453 s for model preload, and 51.687 s through the Qt status update. Evidence: work/sage-windows-20261128/qt-ollama-startup.json in the Codex project workspace.
+- [ ] Windows restricts the automation helper's access to the elevated SAGE window. The Scan drive click from the helper had no effect. The UI still showed Ready to scan and a retained index, and the existing scan timing file predates this run. Use the visible Scan drive control with C: Windows selected to start the fresh scan. The live startup log contains no chat replies yet.
+
+### Cumulative patch and first native scan attempt
+
+- [x] Received E:/Downloads/sage-cumulative-windows-test.patch and applied it to an isolated copy of f439b0c. Verified the patch supplies pages of 10 and separate folder-review action wiring in source. The focused deletion-review and removal-inventory suites passed on Windows (35 and 41 tests respectively).
+- [x] Checked a three-way application of the existing local edits in a separate clone. Five files conflict: conversation.py, deletion_review.py, driver_protection.py, tool_registry.py and test_removal_inventory.py. known_folders.py, qt_application.py and test_deletion_review.py merge cleanly. Original source edits remain in the original checkout and backup. The isolated app test uses the complete supplied patch on its intended baseline.
+- [x] Reached the native scanner on C: using the original checkout. The scan report recorded OSError after obtaining NTFS geometry and before reading bytes or parsing records. The report does not contain a Win32 error code. No successful scan time is available from this attempt.
+- [x] Launched the cumulative build with the standard Qt and timing flags. Windows elevation and the ready window were observed. Waiting for the user to initiate the read-only C: retry with Scan drive, since the unelevated automation helper cannot operate that window.
+- [x] The isolated build completed live Ollama startup in 53.810 s. All 32 focused MFT unit tests also passed on Windows. Native scan and chat replies remain separate acceptance checks.
+
+### Native C: scanner fix and retest
+
+- [x] Reproduced WinError 50 in ReadFile on the raw C: handle. The probe succeeded in obtaining NTFS geometry and seeking to record 0. ReadFile failed with the current open flags, default flags, and explicit no-buffering flags, each with ordinary and aligned buffers. DeviceIoControl with FSCTL_GET_NTFS_FILE_RECORD returned a valid first record.
+- [x] Added a fallback for WinError 50 on the initial raw ReadFile. The fallback obtains NTFS records from Windows, validates their order and length, and uses the existing Python record parser. Optional timing reports now retain the failing API and Win32 error code. Applied the scanner-only fix to the original checkout after verifying a clean application. The cumulative cleanup patch remains in the isolated test copy because of existing conflicts.
+- [x] Retested through the actual Qt Scan drive action with native C: data. The scan completed with 981,919 retained records, including 963,875 direct NTFS record reads. The scanner took 123.902 s, Qt reached its first idle state after 126.375 s, and cleanup became ready after 131.187 s. The report recorded 4,329 skipped records. Evidence: work/sage-windows-20261128/native-c-scan-timing.json in the Codex project workspace.
+- [x] The 33 MFT-focused tests passed on the original checkout after applying the fix, including the new descending-record regression test. Git diff --check passed.
+- [ ] Finish live Assess drive, Show more, separate folder review and the four explanation and follow-up cases. No removal or uninstall was performed.
+- [ ] Investigate C: allocation accounting. The live Qt view displayed 106 GB Windows used capacity and 182 GB retained scan allocation after the fallback completed. The older retained view already showed $BadClus at 76.4 GB scan allocation and 0 B file size. Verify sparse and NTFS metadata accounting before interpreting the retained figure as reclaimable space.
+
+## Deletion impact explanations — 2026-11-28
+
+- [x] Answer what could stop working or be lost for verified files, folders and removal follow-ups.
+- [x] Explain scoped C: cleanup and whole-drive impact from retained scan evidence and existing protection rules.
+- [x] Check the Qt Send and Assess drive flows offscreen with synthetic scan data, capacity and model responses.
+- [ ] Verify generated prose with live Ollama and a native Windows C: scan.
+
+## Scoped deletion verdicts — 2026-11-28
+
+- [x] Classify verified review rows as Keep, Needs review, or Removable with conditions, with item-level impacts and supported routes.
+- [x] Check mixed vendor installs, driver and service evidence, shared packages, Steam library clues, Windows cleanup, browser caches, model stores and personal data.
+- [x] Keep new vendor and launcher advice read-only and distinguish possible duplicates from verified copies.
+- [ ] Validate installed-app discovery, Steam library coverage and generated prose with a real Windows scan and live Ollama.
+
+## Plain-language deletion answers — 2026-11-28
+
+- [x] Start with yes or no, explain the consequence, and name the supported action where available.
+- [x] Separate emptying a container from removing the folder itself. Preserve the full review behind Show deletion details.
+- [x] Verify concise replies and the details action in Qt using a controlled scan and model transport.
+
+## Tree v1 purpose and deletion assessment — 2026-11-28
+
+- [x] Use the actual parent path and file name to explain the role of recognized files in the short deletion reply.
+- [x] Compare before and after on 12 controlled C: paths, including deep user and application files, and check the expected guidance against published documentation.
+- [x] Check the Qt conversation and Assess drive flows with controlled inputs.
+- [ ] Validate live model interpretation and machine-specific Windows dependencies on a native scan.
+
+## Ranked deletion assessment listings — 2026-11-28
+
+- [x] Include recognized deep cleanup routes in ranked drive and scoped assessments.
+- [x] Keep candidate rows ranked by measured allocation and show 10 per page with stable numbering.
+- [x] Keep the ranked list, protected hardware notes, and folder review independently navigable.
+- [x] Check 26 candidates in Qt across 10, 10, and 6 rows using a controlled C: scan.
+- [ ] Check native Windows C: scan performance and real installation inventory coverage.
+
+## Ranked assessment performance check — 2026-11-28
+
+- [x] Compare pre-ranking, ranked, and optimized assessment latency on up to 409,003 synthetic retained records.
+- [x] Reuse cleanup route locations within a scan while rechecking sizes, protection and stale paths. Use bounded hierarchy examples for scoped cleanup lists.
+- [x] Check 370 candidates across 37 pages, stable ordering, stale-scan rejection, and the Qt assessment flow.
+- [ ] Measure native NTFS scanning, actual Windows inventory and live Ollama response times.
+
+## Cumulative Windows readiness check — 2026-11-28
+
+- [x] Reproduce and exclude catalog-protected candidates when combining ranked cleanup and uninstall options.
+- [x] Reproduce and exclude legacy cleanup suggestions inside or below a junction.
+- [x] Run cumulative Qt checks on retained C: data, including the detailed folder view, deep candidates, yes/no impact replies, and pages of ten.
+- [x] Run the full Linux-side suite. The two new regression cases pass and the previous failure list is unchanged.
+- [ ] Verify UAC, native C: MFT scanning, installed applications, and live Ollama in the actual Windows environment.
+
+- [x] Installed the cumulative patch in the Windows checkout. Preserved the native C: scan fallback and unrelated local Qt edits.
+- [x] Verified the installed merge on Windows: 35 deletion review, 41 removal inventory, 33 MFT, and 1 offscreen Qt shutdown test passed. The cleanup suite passed 12 of 13. Its permanent-delete test reproduced the same WinError 5 on f439b0c.
+
+## Qt default and response delivery — 2026-11-28
+
+- [x] Made Qt the default desktop app and removed Tk imports from its startup path. Historical Tk test scripts still use their compatibility view.
+- [x] Deliver completed work and the first visible reply text without waiting for the old UI poll. Drain worker events in bounded slices so large bursts yield to the UI. Keep the remaining stream updates batched.
+- [x] Verified default startup and signed hard-link selection offscreen. On a synthetic 26-candidate fixture, seven paired runs measured median first assessment results of 172 ms before and 141 ms after, first paging at 78 ms and 16 ms, and folder review at 63 ms and 31 ms. Complete assessment was roughly 188 ms in both builds. Paging and folder review made zero model calls.
+- [ ] Measure native scanning, indexing and live Ollama separately when live benchmarking resumes. The offscreen comparison used simulated scan and model inputs.
+
+## Optional software review and personal storage exclusion — 2026-11-30
+
+- Scoped cleanup now distinguishes a service-backed application from recognized Windows, driver, shared component, and catalog protection. Product names used in this review come from retained service paths and executable version metadata. A service with incomplete identity stays protected in the full review. Software advice names the impact and requires a verified registration to offer an uninstall route.
+- Cleanup proposals skip known personal storage, redirected Known Folders, OneDrive paths and the Recycle Bin. Downloads installers and archives no longer qualify by extension. The full folder review and explicit path explanations remain available.
+- The offscreen Qt replay reconstructed 113,282 records from the retained C: index and used readable Windows registrations and simulated Ollama routing. EA and SafeExamBrowser appeared for software review. WindowsApps and the Windows SYSTEM registry file remained protected. The sampled ZIP had no removal route. Windows service coverage was incomplete.
+- Qt cleanup cards now open Installed apps or reveal the item in Explorer. These cards do not execute deletion or uninstall commands.
+- 93 focused checks passed. The separate permanent-delete test still hits the existing Windows permission restriction in the sandbox.
+- Public release still needs a clean Windows installer and uninstall check, native C: and live local model acceptance, and a decision on release signing and distribution. The space accounting discrepancy, curated reference retrieval, incremental scan refresh, and privilege separation remain open.
+
+### Cleanup quick actions
+
+- Post-scan cache suggestions remain. The Qt review can open Windows Storage settings or Installed apps, and reveal a reported cache or verified software service in Explorer. Service review names the registered executable location. The action reveals the file without launching it.
+- The 113,282-record retained C: replay confirmed the EA service link in the rendered Qt transcript. 94 focused tests passed. Exact Installed apps navigation for desktop apps requires an OS-supported app identity and was not assumed from the folder name.
+
+## V1 explanation integration and cross-drive acceptance — 2026-11-30
+
+- [x] Port the concise, evidence-grouped explanation style from fixed-27-11-v1 (eeabd5d) into local purpose and removal explanations. Give examples their actual parent paths. Aim for roughly 70% ASD-STE100 style.
+- [x] Separate purpose-only replies from removal advice. Bound the hierarchy walk for broad requests and show purpose alongside recognized items in the C: assessment.
+- [x] Apply the verified prior cleanup changes. Secondary-drive recommendations exclude registered services, registered apps and cleanup folders containing executable or installer payloads. Keep C: cache suggestions and optional software review. Assess drive now renders its verified result once without Ollama.
+- [x] Pass all 131 focused checks. The mixed Finder/streaming test now uses the current planner response schema. Replay 113,282 retained C: records in Qt and verify the synthetic secondary-drive assessment shows the single eligible 64 MB candidate once.
+- [x] Exercise actual bounded filesystem metadata from C:, E:, F: and G: in offscreen Qt, with technical and nontechnical questions. The model-free E:, G: and C: purpose replies took 0.16–0.25 seconds but lacked some wanted details. F: Git timed out on the live model. The live C: Windows Update impact reply was correct and took 101.83 seconds.
+- [ ] Retest the separately staged fallback improvements for recognized Windows locations and project manifests, and for exact purpose questions when the routing model stalls. They were prepared after the two verification rounds and were not copied into the live checkout.
+- [ ] Diagnose Ollama residency and context reload latency. Verify a stable warm purpose run, including F: Git, before release. A full native NTFS scan needs an elevated Windows session. This validation used selected real paths and the retained C: index.
+- [ ] Validate install/uninstall on clean Windows and signing/packaging for the chosen distribution. The wheel smoke attempt could not run with the available offline build dependencies.
+- [ ] Earlier roadmap remains open: reconcile attributed versus reclaimable space, verify more managed cleanup routes, add exact app settings links where identity is supported, curate documentation retrieval, expand dependency evidence, and validate privilege separation and incremental scans before release.
+
+## Live transcript follow-up: scope, cleanup review and chat layout — 2026-11-30
+
+- Corrected scope substitution across unrelated and similarly named folders. A verified explicit target overrides an inferred scope. A separately named child stays anchored inside its explicit container. Topic search uses the existing semantic index, with a verified literal scope.
+- Updated scoped reviews to show all eligible entries in one response. Each row includes the full path and size, verdict, observed contents, purpose and impact where the evidence supports them. Protected and personal entries stay out of the recommendation list.
+- Moved the jump arrow and offline assessment into the chat header. Shift triggers path suggestions, Ctrl+V pastes, and the chat footer has no rotating facts or indexing notice.
+- Restored the confirmation action for permanently clearing recognized browser cache contents. Ambiguous cache locations still open for review. Verification used a callback fixture and did not remove live cache files.
+- The Qt replay used 114,162 retained C: records and passed the explicit and bare Program Files checks with intentionally wrong model scopes. The split still rendered at 574/822 in offscreen Qt. The next layout correction remains staged for verification.
+- 128 checks passed in the wider run. The two affected failures passed in the targeted follow-up. A full native Windows UI run and measured live Ollama accuracy are still pending.
+
+## Pane, folder evidence and local AI recovery — 2026-11-30
+
+- [x] Fix the balanced splitter. Offscreen Qt measured 698 px for each pane, including after the scoped conversation replay on 114,164 C: records.
+- [x] Provide Start AI when Ollama is reachable without a loaded model. Show Retry AI after a failed start, retain the reason in the tooltip, and show Ready only when Ollama reports a resident model. Drive assessment remains usable offline.
+- [x] Enrich remaining folder entries with registered child installations and bounded executable metadata from retained paths when available. This information explains the contents and does not grant a cleanup or uninstall route.
+- [x] Use the detailed Windows and project purpose data in the evidence-only reply, including when the model times out. Keep purpose questions free of removal advice.
+- [x] Validate live Ollama with explicit Program Files, bare Program Files and explicit Program Files (x86), with the opposite folder as prior scope. All three stayed in scope. This earlier candidate took 63.3, 45.3 and 16.8 seconds. The final verified fast path handled an explicit Program Files request in 1.50 seconds without Ollama in the retained replay. Other phrasing and semantic searches still use NLP and the local index.
+- [x] Pass 134 focused tests. The worker state and retry controls were checked in Qt, and no live cache files were deleted.
+- [ ] Remaining release work: additional live intent and semantic search coverage, faster model responses for complex and unqualified requests, a fresh elevated NTFS acceptance pass, clean Windows installer validation and distribution signing. Keep the earlier roadmap for reclaimable-space accuracy, documented app cleanup routes, verified package navigation, curated references and incremental scanning.

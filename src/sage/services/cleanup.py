@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 
 from ..models import ScanResult
-from ..platform.windows.delete_access import windows_system_path
+from ..platform.windows.delete_access import personal_folders, personal_storage_path, windows_system_path
 from .evidence import format_bytes
 from .driver_protection import contains_driver_files, driver_related
 import ntpath
@@ -19,6 +19,11 @@ import ntpath
 MIN_SUGGESTION_BYTES = 20 * 1024 * 1024
 MAX_SUGGESTIONS = 12
 _USER = r"users\\[^\\]+\\"
+_DIRECT_BROWSER_CACHE = re.compile(
+    _USER + r"appdata\\local\\(?:(?:google\\chrome|microsoft\\edge)\\user data\\[^\\]+\\"
+    r"(?:cache|code cache|gpucache|service worker\\cachestorage)|"
+    r"mozilla\\firefox\\profiles\\[^\\]+\\cache2)"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +36,12 @@ class CleanupSuggestion:
     action: str = "delete"
 
 
+def direct_cache_allowed(suggestion: CleanupSuggestion) -> bool:
+    """Direct cleanup covers contents of recognized browser cache directories only."""
+    relative = ntpath.splitdrive(ntpath.normcase(ntpath.normpath(suggestion.path)))[1].lstrip("\\")
+    return bool(suggestion.action == "delete" and suggestion.contents_only and _DIRECT_BROWSER_CACHE.fullmatch(relative))
+
+
 @dataclass(frozen=True, slots=True)
 class _Rule:
     names: frozenset[str]
@@ -40,7 +51,6 @@ class _Rule:
     contents_only: bool = True
     action: str = "delete"
     directory: bool = True
-    suffixes: tuple[str, ...] = ()
     sibling: str = ""
 
 
@@ -50,8 +60,6 @@ def _rule(names: str, pattern: str, title: str, reason: str, **options) -> _Rule
 
 # Paths are matched relative to the drive root, lowercase, without a leading backslash.
 _RULES = (
-    _rule("$recycle.bin", r"^\$recycle\.bin$", "Recycle Bin",
-          "Items in the Recycle Bin. Emptying it removes their recovery option; measured allocation is not a guaranteed space saving.", action="empty_recycle_bin"),
     _rule("windows.old|$windows.~bt|$windows.~ws", r"^(windows\.old|\$windows\.~bt|\$windows\.~ws)$",
           "Previous Windows installation / upgrade files",
           "Left over from a Windows upgrade. After deleting, you can no longer roll back that upgrade.",
@@ -107,9 +115,6 @@ _RULES = (
           "node_modules (project dependencies)",
           "A node_modules folder beside package.json. Preserve source and local changes; verify dependencies and any private packages remain available before removal.",
           contents_only=False, sibling="package.json"),
-    _rule("", _USER + r"downloads\\[^\\]+$", "Executable or disk image in Downloads",
-          "An executable, installer-format file or disk image in Downloads. Its purpose and another available copy were not verified; keep it if it is your only copy.",
-          contents_only=False, directory=False, suffixes=(".exe", ".msi", ".msix", ".iso")),
 )
 
 
@@ -121,29 +126,74 @@ def _has_sibling(result: ScanResult, parent_frn: int, name: str) -> bool:
     )
 
 
+def _retained_cleanup_path(result: ScanResult, frn: int) -> bool:
+    """Require an intact scanned path that does not cross a reparse point."""
+    seen = set()
+    while frn not in seen and frn not in result.unresolved_frns:
+        record = result.records.get(frn)
+        if record is None or record.attributes & 0x400:
+            return False
+        if frn == result.root_frn:
+            return True
+        seen.add(frn)
+        frn = record.parent_frn
+    return False
+
+
+def _scope_records(result: ScanResult, scope_frn: int | None):
+    if scope_frn is None or scope_frn == result.root_frn:
+        yield from result.records.values()
+        return
+    pending = [scope_frn]
+    visited = set()
+    while pending:
+        frn = pending.pop()
+        if frn in visited:
+            continue
+        visited.add(frn)
+        record = result.records.get(frn)
+        if record is None or record.attributes & 0x400:
+            continue
+        yield record
+        if record.is_directory:
+            pending.extend(result.children.get(frn, ()))
+
+
+def contains_software_payload(result: ScanResult, frn: int) -> bool:
+    """Treat runnable files and installer packages as exclusion evidence."""
+    suffixes = ('.exe', '.com', '.dll', '.sys', '.drv', '.ocx', '.inf', '.msi', '.msp',
+                '.appx', '.appxbundle', '.msix', '.msixbundle', '.cmd', '.bat', '.ps1')
+    return any((not record.is_directory and record.name.casefold().endswith(suffixes))
+               or (record.is_directory and record.name.casefold() == 'windowsapps')
+               for record in _scope_records(result, frn))
+
+
 def find_cleanup_suggestions(
     result: ScanResult, limit: int | None = MAX_SUGGESTIONS, minimum: int = MIN_SUGGESTION_BYTES,
-    *, scope: str | None = None
+    *, scope: str | None = None, scope_frn: int | None = None, blocked_paths: tuple[str, ...] = ()
 ) -> list[CleanupSuggestion]:
     """Return the largest rule-matched items, without nesting one inside another."""
     if not result.sizes_complete:
         return []
     prefix = len(result.volume.drive) + 1
+    secondary = not windows_system_path(result.volume.drive + "\\", include_ancestors=True)
     found: list[CleanupSuggestion] = []
     # Only reject impossible names here; the original ordered rules decide eligibility.
     candidate_names = {name for rule in _RULES for name in rule.names}
-    candidate_suffixes = tuple(suffix for rule in _RULES for suffix in rule.suffixes)
-    for record in result.records.values():
+    personal = personal_folders()
+    scope_key = ntpath.normcase(ntpath.normpath(scope)).rstrip("\\") + "\\" if scope else ""
+    blocked = tuple(ntpath.normcase(ntpath.normpath(path)).rstrip("\\") + "\\" for path in blocked_paths)
+    for record in _scope_records(result, scope_frn):
         if record.frn == result.root_frn:
             continue
         name = record.name.casefold()
-        if name not in candidate_names and not name.endswith(candidate_suffixes):
+        if name not in candidate_names:
             continue
         relative: str | None = None
         for rule in _RULES:
             if rule.directory != record.is_directory:
                 continue
-            if name not in rule.names and not (rule.suffixes and name.endswith(rule.suffixes)):
+            if name not in rule.names:
                 continue
             allocated = (
                 result.directory_sizes.get(record.frn, (0, 0))[1]
@@ -153,24 +203,29 @@ def find_cleanup_suggestions(
                 break
             if relative is None:
                 path = result.path_for(record.frn)
-                if path is None or windows_system_path(path, include_ancestors=True):
+                if (path is None or windows_system_path(path, include_ancestors=True)
+                        or personal_storage_path(path, personal)):
                     break
-                if scope:
-                    key = ntpath.normcase(ntpath.normpath(path))
-                    scope_key = ntpath.normcase(ntpath.normpath(scope)).rstrip("\\")
-                    if key != scope_key and not key.startswith(scope_key + "\\"):
-                        break
+                key = ntpath.normcase(ntpath.normpath(path)).rstrip("\\") + "\\"
+                if scope_key and not key.startswith(scope_key):
+                    break
+                if any(key.startswith(other) or other.startswith(key) for other in blocked):
+                    break
                 relative = path[prefix:].casefold()
             if rule.pattern.search(relative):
+                if not _retained_cleanup_path(result, record.frn):
+                    break
                 if rule.sibling and not _has_sibling(result, record.parent_frn, rule.sibling):
                     break
                 if driver_related(path, rule.title) or contains_driver_files(result, record.frn):
+                    break
+                if secondary and contains_software_payload(result, record.frn):
                     break
                 found.append(CleanupSuggestion(
                     path, rule.title, rule.reason, allocated, rule.contents_only, rule.action
                 ))
                 break
-    found.sort(key=lambda suggestion: suggestion.allocated, reverse=True)
+    found.sort(key=lambda suggestion: (-suggestion.allocated, suggestion.path.casefold()))
     chosen: list[CleanupSuggestion] = []
     for suggestion in found:
         key = suggestion.path.casefold() + "\\"
@@ -185,7 +240,7 @@ def find_cleanup_suggestions(
 def cleanup_report(result: ScanResult, suggestions: list[CleanupSuggestion]) -> str:
     drive = result.volume.drive
     if not result.sizes_complete:
-        return "Sizes are still being measured. I'll list exactly what you can delete once they finish."
+        return "Sizes are still being measured. I'll list cleanup candidates when measurements are ready."
     if not suggestions:
         return (
             f"No matching cleanup candidates over {format_bytes(MIN_SUGGESTION_BYTES)} "
@@ -198,6 +253,5 @@ def cleanup_report(result: ScanResult, suggestions: list[CleanupSuggestion]) -> 
         f"({format_bytes(total)} of attributed allocation), largest first. "
         "These match known location or file-type rules; their current use, recoverability "
         "and replacement copies were not verified. Actual space recovered may differ. "
-        "Review each condition before deletion. Deletion is **permanent** "
-        "(it skips the Recycle Bin), and files in use are skipped."
+        "Review the impact and use the owning app or Windows cleanup controls where available."
     )

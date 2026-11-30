@@ -169,6 +169,27 @@ def personal_folders() -> tuple[str, ...]:
     return tuple(dict.fromkeys(found))
 
 
+def personal_storage_path(path: str, known_folders: tuple[str, ...]) -> bool:
+    """Exclude personal roots and folders that would remove them as descendants."""
+    if recycle_bin_path(path):
+        return True
+    path = ntpath.normcase(ntpath.normpath(path.removeprefix("\\\\?\\"))).rstrip("\\")
+    parts = ntpath.splitdrive(path)[1].strip("\\").split("\\")
+    if any(part == 'onedrive' or part.startswith('onedrive - ') for part in parts):
+        return True
+    if len(parts) >= 3 and parts[0] == 'users' and parts[2] in {
+        'desktop', 'documents', 'downloads', 'music', 'pictures', 'videos',
+    }:
+        return True
+    if not ntpath.splitdrive(path)[1]:
+        return False
+    for folder in known_folders:
+        root = ntpath.normcase(ntpath.normpath(folder)).rstrip("\\")
+        if path == root or path.startswith(root + "\\") or root.startswith(path + "\\"):
+            return True
+    return False
+
+
 def provisioned_app_names() -> list[str]:
     """Read AppX/MSIX package names provisioned for new users on this PC."""
     if os.name != "nt":

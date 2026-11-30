@@ -19,7 +19,7 @@ These rules record the user's requirements and the implemented controller bounda
 - Validate through the visible app and real local AI, including rendered results, context transitions, drafts, paging, choices and cancellation. Do not replace live checks with CLI query tests. Label controlled scan data clearly; it does not validate a real C-drive scan.
 - Record cold startup separately from warm query latency. A measured sample is not an SLA. Deployment requires actual C-drive and native Windows acceptance, plus review of remaining explanation-quality risks.
 
-Implementation: `services/conversation.py` owns request flow/state; `services/tool_registry.py` owns validated evidence; `ui/application.py` owns request IDs/workers; `ui/assistant_panel.py` owns presentation and normal submission controls.
+Implementation: `services/conversation.py` owns request flow/state; `services/tool_registry.py` owns validated evidence; `ui/application.py` owns request IDs/workers; `ui/qt_application.py` owns presentation and submission controls.
 
 Semantic search rules:
 

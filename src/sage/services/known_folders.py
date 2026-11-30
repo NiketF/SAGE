@@ -123,8 +123,6 @@ _ENTRIES = (
     (_U + r"downloads", "Your Downloads folder.", "Review the actual contents and preserve needed files. This location alone does not establish application dependencies or replacement copies."),
     (_U + r"(?:documents|pictures|videos|music|desktop)", "One of your personal folders.",
      "Personal files: only you can decide what to keep; back up before deleting."),
-    (_U + r"appdata\\local\\ollama", "On Windows, Ollama uses this user folder for app and server logs and downloaded updates.",
-     "Review logs and pending updates separately. Use Installed apps if you no longer need Ollama."),
     (_U + r"appdata\\local\\temp", "Your temporary files.", "Clear via Settings > System > Storage > Temporary files."),
     (_U + r"appdata\\local\\packages\\[^\\]+", "Data for a Microsoft Store app.", "Reset or uninstall the app via Installed apps."),
     (_U + r"appdata\\local\\programs\\[^\\]+", "An app installed for your user account only.", "Uninstall it via Settings > Apps > Installed apps."),

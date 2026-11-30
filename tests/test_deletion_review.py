@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from test_removal_inventory import scan
-from sage.services.deletion_review import review_contents, review_text
+from sage.services.deletion_review import review_contents, review_text, service_location_links
 from sage.services.retrieval import ScanEvidence
 from sage.services.sensitive_store import SensitiveStore
 from sage.services.scan_changes import ScanChanges
@@ -17,6 +17,83 @@ from sage.services.local_ai import OllamaClient
 
 
 class DeletionReviewTests(unittest.TestCase):
+    def test_unregistered_folder_explains_program_metadata_without_claiming_uninstall(self):
+        path = r'C:\Program Files'
+        names = {'Program Files/Unregistered/bin/worker.exe': 100}
+        evidence = ScanEvidence(scan(names, drive='C:'))
+        with patch('sage.services.deletion_review.version_info',
+                   return_value={'FileDescription': 'Document conversion worker'}) as info:
+            review = review_contents(evidence, path, ToolRegistry._removal_assessment,
+                                     apps=[], services=([], True), all_entries=True)
+        response = review_text(review)
+        self.assertIn('Document conversion worker', response)
+        self.assertIn('worker.exe', response)
+        self.assertEqual(review['items'][0]['verdict'], 'Needs review')
+        self.assertIsNone(review['items'][0]['removal_route'])
+        info.assert_called_once()
+
+    def test_verified_windows_purpose_is_available_when_live_routing_stalls(self):
+        path = r'C:\Windows\SoftwareDistribution\Download'
+        result = scan({'Windows/SoftwareDistribution/Download/update.bin': 10}, drive='C:')
+        assistant = DriveAssistant(result, OllamaClient(
+            transport=lambda _: (_ for _ in ()).throw(RuntimeError('Offline'))))
+        with patch.dict('os.environ', {'SystemRoot': r'C:\Windows'}):
+            reply = assistant.ask(f'What is "{path}" for?')
+        self.assertIn('Windows Update stores downloaded update packages here', reply)
+        self.assertNotIn('cleanup', reply.lower())
+        self.assertEqual(assistant.focus, [path])
+
+    def test_explicit_cleanup_can_answer_before_local_model_startup(self):
+        result = scan({'Tools/Primary/item.dat': 10, 'Tools/Primary Archive/old.dat': 100}, drive='C:')
+        assistant = DriveAssistant(result)
+        assistant.scope = r'C:\Tools\Primary Archive'
+        with patch.object(assistant.client, 'chat') as chat, \
+             patch.object(assistant.evidence, '_installed_applications', return_value=[]), \
+             patch('sage.services.deletion_review.registered_service_images', return_value=([], True)):
+            reply = assistant.ask(r'Help me clean "C:\Tools\Primary"')
+        self.assertIn(r'C:\Tools\Primary\item.dat', reply)
+        self.assertNotIn('old.dat', reply)
+        self.assertEqual(assistant.last_timings['model_calls'], 0)
+        chat.assert_not_called()
+
+    def test_current_literal_scope_overrides_model_and_prior_scope_for_related_names(self):
+        names = {
+            'Program Files/Native/marker.dat': 10,
+            'Program Files (x86)/Legacy/other.dat': 20,
+            'Projects/Current/child.dat': 10,
+            'Projects/Current Archive/old.dat': 20,
+        }
+        for requested, wrong, visible, hidden in (
+            (r'C:\Program Files', r'C:\Program Files (x86)', 'Native', 'Legacy'),
+            ('Program Files', r'C:\Program Files (x86)', 'Native', 'Legacy'),
+            (r'C:\Projects\Current', r'C:\Projects\Current Archive', 'child.dat', 'old.dat'),
+        ):
+            with self.subTest(requested=requested):
+                def transport(_):
+                    return {'message': {'content': json.dumps({'goal': 'cleanup_inventory', 'scope': wrong})}}
+                assistant = DriveAssistant(scan(names, drive='C:'), OllamaClient(transport=transport))
+                assistant.scope = wrong
+                assistant.focus = [wrong]
+                with patch.object(assistant.evidence, '_installed_applications', return_value=[]), \
+                     patch('sage.services.deletion_review.registered_service_images', return_value=([], True)):
+                    reply = assistant.ask(f'Help me clean {requested}')
+                self.assertIn(visible, reply)
+                self.assertNotIn(hidden, reply)
+                self.assertEqual(assistant.last_timings['model_calls'], 1)
+                self.assertIn('**Verdict:**', reply)
+
+    def test_meaningful_search_keeps_literal_folder_as_its_semantic_scope(self):
+        names = {'Projects/Current/report.dat': 1, 'Projects/Current Archive/older.dat': 1}
+        model = OllamaClient(transport=lambda _: {'message': {'content': json.dumps({
+            'goal': 'search', 'match': 'meaning', 'query': 'budget planning',
+            'scope': r'C:\Projects\Current Archive',
+        })}})
+        assistant = DriveAssistant(scan(names, drive='C:'), model)
+        assistant._workflow = 'auto'
+        plan = assistant._interpret_question(r'Find files for budget planning in "C:\Projects\Current"', (), '', 10)
+        self.assertEqual(plan['lookup'], 'semantic_search')
+        self.assertEqual(plan['scope'], r'C:\Projects\Current')
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = SensitiveStore(str(Path(self.tmp.name) / 'catalog.sqlite3'))
@@ -56,13 +133,37 @@ class DeletionReviewTests(unittest.TestCase):
         report = self.review({'Mixed/App/bin/main.dll': 10}, r'E:\Mixed\App\bin',
                              apps=[{'name': 'Editor', 'location': r'E:\Mixed\App', 'location_verified': True}])
         self.assertIn('registered installation of Editor', report['items'][0]['role'])
-        self.assertIn('uninstaller', report['items'][0]['impact'])
+        self.assertNotIn('uninstaller', report['items'][0]['impact'])
+        self.assertEqual(report['items'][0]['verdict'], 'Keep')
 
     def test_nested_registered_service_blocks_whole_target(self):
         report = self.review({'Mixed/App/driver.sys': 10, 'Mixed/notes.txt': 5},
                              services=([(r'E:\Mixed\App\driver.sys', 'DeviceService')], False))
         self.assertIn('DeviceService', report['target']['impact'])
         self.assertIn('coverage is incomplete', review_text(report))
+
+    def test_verified_software_service_is_visible_but_hardware_and_personal_data_are_filtered(self):
+        root = r'C:\Program Files'
+        names = {'Program Files/Optional/worker.exe': 500,
+                 'Program Files/Device/worker.exe': 100, 'Program Files/Device/component.sys': 50,
+                 'Program Files/Personal/report.zip': 80}
+        services = [(root + r'\Optional\worker.exe', 'FixtureService'),
+                    (root + r'\Device\worker.exe', 'FixtureDeviceService')]
+        with patch('sage.services.deletion_review.version_info',
+                   return_value={'ProductName': 'Fixture App', 'CompanyName': 'Fixture Publisher'}), \
+             patch('sage.services.deletion_review.personal_folders', return_value=(root + r'\Personal',)):
+            report = self.review(names, root, drive='C:', services=(services, True), exclude_kept=True)
+        self.assertEqual([row['path'] for row in report['items']], [root + r'\Optional'])
+        row = report['items'][0]
+        self.assertEqual(row['verdict'], 'Needs review')
+        self.assertTrue(row['software_review'])
+        self.assertIsNone(row['removal_route'])
+        self.assertIn('Fixture App', row['role'])
+        self.assertIn('leave the service registered', row['impact'])
+        self.assertIn(root + r'\Optional\worker.exe', row['impact'])
+        self.assertEqual(service_location_links(report['items']), [
+            {'label': 'Show FixtureService in Explorer', 'reveal_path': root + r'\Optional\worker.exe'},
+        ])
 
     def test_all_direct_entries_reachable_in_nonoverlapping_pages(self):
         names = {f'Mixed/file{i:02}.txt': i for i in range(53)}
@@ -180,25 +281,29 @@ class DeletionReviewTests(unittest.TestCase):
 
     def test_removal_pages_rank_apps_and_skip_driver_registrations_and_packages(self):
         names = {f'Mixed/Tool{i}/run.exe': 10 + i for i in range(20)}
-        names.update({'Mixed/Display/runtime.exe': 900, 'Mixed/Vendor/Extras/device.sys': 100})
-        apps = [{'location': fr'E:\Mixed\Tool{i}', 'name': f'Tool{i}', 'location_verified': True,
+        names.update({'Mixed/Display/runtime.exe': 900, 'Mixed/Vendor/Extras/device.sys': 100,
+                      'Mixed/Processor Graphics/helper.dll': 200})
+        apps = [{'location': fr'C:\Mixed\Tool{i}', 'name': f'Tool{i}', 'location_verified': True,
                  'uninstall_available': True, 'uninstall_string': 'unused'} for i in range(20)]
-        apps += [dict(apps[0], location=fr'E:\Mixed\{folder}', name=name) for folder, name in
-                 [('Display', 'NVIDIA Graphics Driver'), ('Vendor', 'Device Utilities')]]
-        assistant = DriveAssistant(scan(names))
+        apps += [dict(apps[0], location=fr'C:\Mixed\{folder}', name=name) for folder, name in
+                 [('Display', 'NVIDIA Graphics Driver'), ('Vendor', 'Device Utilities'),
+                  ('Processor Graphics', 'Example Processor Graphics')]]
+        assistant = DriveAssistant(scan(names, drive='C:'))
         with patch.object(assistant, '_sensitive_store', return_value=self.store), \
              patch.object(assistant.evidence, '_installed_applications', return_value=apps), \
              patch('sage.services.tool_registry.registered_service_images', return_value=([], True)), \
              patch('sage.services.deletion_review.registered_service_images', return_value=([], True)):
-            first = assistant._removal_report(r'E:\Mixed', contents=True)
+            first = assistant._removal_report(r'C:\Mixed', contents=True)
             self.assertEqual(assistant.reply_actions[0]['label'], 'Show more review items')
             second = assistant.answer('show more review items')
-        self.assertIn('1–16 of 20', first)
-        self.assertIn('17–20 of 20', second)
+        self.assertIn('1–10 of 20', first)
+        self.assertIn('11–20 of 20', second)
         self.assertLess(first.index('**Tool19**'), first.index('**Tool18**'))
         self.assertLess(second.index('**Tool3**'), second.index('**Tool0**'))
         self.assertNotIn('**NVIDIA Graphics Driver**', first + second)
         self.assertNotIn('**Device Utilities**', first + second)
+        self.assertNotIn('**Example Processor Graphics**', first + second)
+        self.assertIn('Contains program files such as `run.exe`', first)
 
     def test_description_prompt_uses_all_retained_children_and_parent_context(self):
         names = {f'Projects/Editor/Logs/history{i}.log': i for i in range(130)}
@@ -215,6 +320,8 @@ class DeletionReviewTests(unittest.TestCase):
                 seen.append(payload)
                 rules = payload['messages'][0]['content']
                 self.assertIn('Do not discuss deleting', rules)
+                self.assertIn('about 70% of the way', rules)
+                self.assertIn('actual parent_path', rules)
                 self.assertIn('why this location makes sense', rules)
                 evidence = json.loads(payload['messages'][-1]['content'].split('Verified evidence: ', 1)[1])
                 tree = evidence['selected_items'][0]['explanation_hierarchy']
@@ -222,14 +329,31 @@ class DeletionReviewTests(unittest.TestCase):
                 self.assertEqual(tree['parent_count'], 3)
                 self.assertEqual(tree['parents'][0]['path'], r'E:\Projects\Editor')
                 self.assertIn(target + r'\Nested\pyproject.toml', tree['role_markers'])
-                data = {'calls': None, 'description': 'This storage area likely keeps Editor activity logs with the project.'}
+                nested = next(row for row in tree['file_types'] if row['extension'] == '.toml')
+                self.assertEqual(nested['parent_path'], target + r'\Nested')
+                data = {'calls': None, 'description': 'This storage area likely keeps Editor activity logs with the project. '
+                        'You can delete this folder to free space.'}
             return {'message': {'content': json.dumps(data)}}
 
         assistant = DriveAssistant(result, OllamaClient(transport=respond))
-        reply = assistant.ask(f'Why does "{target}" exist on this drive?')
+        streamed = []
+        reply = assistant.ask(f'Why does "{target}" exist on this drive?', on_token=streamed.append)
         self.assertIn('keeps Editor activity logs', reply)
+        self.assertNotIn('You can delete', reply)
+        self.assertNotIn('You can delete', ''.join(streamed))
         self.assertEqual(assistant.last_links, [])
         self.assertEqual(len(seen), 1)
+
+    def test_offline_purpose_uses_scan_without_advice_or_model_wait(self):
+        path = r'E:\Projects\Editor'
+        assistant = DriveAssistant(scan({'Projects/Editor/pyproject.toml': 10}))
+        with patch.object(assistant.client, 'runtime_state', return_value='Unloaded'), \
+             patch.object(assistant.client, 'chat') as chat:
+            reply = assistant.ask(f'What is "{path}" for?')
+        self.assertIn('Python project', reply)
+        self.assertNotIn('delete', reply.lower())
+        self.assertEqual(assistant.last_links, [])
+        chat.assert_not_called()
 
     def test_complete_hierarchy_does_not_walk_junction_children(self):
         evidence = ScanEvidence(scan({'Mixed/logs.txt': 5, 'Mixed/link/hidden.txt': 1}))
@@ -254,6 +378,296 @@ class DeletionReviewTests(unittest.TestCase):
         report = review_contents(evidence, r'E:\Mixed\link\nested', ToolRegistry._removal_assessment,
                                  store=self.store, apps=[], services=([], True))
         self.assertIn('inside a link', report['error'])
+
+
+
+    def test_chat_impact_keeps_the_named_folder_for_followups(self):
+        path = r'C:\Users\Ada\AppData\Local\Ollama'
+        child = path + r'\models'
+        plans = iter([{'goal': 'remove_item', 'subject': 'Ollama'}, {'goal': 'remove_item'}])
+        prompts = []
+
+        def respond(payload):
+            if payload['format']['required'] == ['goal']:
+                data = next(plans)
+            else:
+                prompts.append(json.loads(payload['messages'][-1]['content']))
+                data = {'purpose': f'The scan found model data under `{child}`.',
+                        'impact': 'If these are downloaded models, tools using them may need a new download.'}
+            return {'message': {'content': json.dumps(data)}}
+
+        result = scan({'Users/Ada/AppData/Local/Ollama/models/file.blob': 1024}, drive='C:')
+        assistant = DriveAssistant(result, OllamaClient(transport=respond))
+        with patch.object(assistant, '_sensitive_store', return_value=self.store):
+            first = assistant.ask('Can I delete Ollama?')
+            second = assistant.ask('What would stop working if it were gone?')
+        self.assertEqual([item['scan_evidence']['target']['path'] for item in prompts], [path, path])
+        self.assertEqual(prompts[0]['scan_evidence']['examples'][0]['path'], child)
+        for reply in (first, second):
+            self.assertIn('may need a new download', reply)
+            self.assertTrue(reply.startswith("**No, I can't recommend deleting it yet.**"))
+            self.assertNotIn('Contents and deletion impact review', reply)
+        self.assertEqual(assistant.focus, [path])
+        self.assertEqual(assistant.reply_actions[0]['label'], 'Show deletion details')
+        self.assertIn('Contents and deletion impact review', assistant.ask('show deletion details'))
+        self.assertEqual(assistant.last_timings['model_calls'], 0)
+
+    def test_chat_c_drive_contents_explain_distinct_impacts(self):
+        def respond(payload):
+            if payload['format']['required'] == ['goal']:
+                data = {'goal': 'cleanup_inventory', 'scope': 'C drive', 'investigate': True}
+            else:
+                evidence = json.loads(payload['messages'][-1]['content'])['scan_evidence']
+                self.assertEqual(evidence['target']['path'], 'C:\\')
+                self.assertEqual({row['path'] for row in evidence['examples']}, {r'C:\Windows', r'C:\Users'})
+                data = {'purpose': 'The scan found Windows files and user folders at the drive root.',
+                        'impact': 'Deleting system files can stop Windows from starting. Deleting user files can lose local work.'}
+            return {'message': {'content': json.dumps(data)}}
+
+        result = scan({'Windows/System32/main.dll': 20, 'Users/Ada/Downloads/report.pdf': 5}, drive='C:')
+        assistant = DriveAssistant(result, OllamaClient(transport=respond))
+        with patch.object(assistant, '_sensitive_store', return_value=self.store):
+            reply = assistant.ask('What can I remove inside C drive and what could it affect?')
+        self.assertTrue(reply.startswith('**No, I found no verified removal option here.**'))
+        self.assertIn('stop Windows from starting', reply)
+        self.assertNotIn('Contents and deletion impact review', reply)
+        self.assertEqual(assistant.last_timings['model_calls'], 2)
+
+    def test_chat_drive_root_impact_is_available_without_a_generation_call(self):
+        def respond(payload):
+            self.assertEqual(payload['format']['required'], ['goal'])
+            return {'message': {'content': '{"goal":"remove_item","subject":"C:"}'}}
+
+        with patch.dict('os.environ', {'SystemRoot': r'C:\Windows'}):
+            result = scan({'Windows/System32/main.dll': 20}, drive='C:')
+            assistant = DriveAssistant(result, OllamaClient(transport=respond))
+            with patch.object(assistant, '_sensitive_store', return_value=self.store):
+                reply = assistant.ask('What happens if I delete the C drive itself?')
+        self.assertIn('prevent Windows from starting', reply)
+        self.assertEqual(assistant.last_timings['model_calls'], 1)
+
+    def test_chat_unknown_explanation_path_falls_back_to_verified_file_impact(self):
+        path = r'E:\Mixed\settings.json'
+
+        def respond(payload):
+            if payload['format']['required'] == ['goal']:
+                data = {'goal': 'remove_item'}
+            else:
+                data = {'purpose': 'See `E:\\Other\\backup.json`.',
+                        'impact': 'The backup can restore it.'}
+            return {'message': {'content': json.dumps(data)}}
+
+        result = scan({'Mixed/settings.json': 4, 'Other/backup.json': 2})
+        assistant = DriveAssistant(result, OllamaClient(transport=respond))
+        with patch.object(assistant, '_sensitive_store', return_value=self.store):
+            reply = assistant.ask(f'What happens if I delete "{path}"?')
+        self.assertIn('lose settings or data', reply)
+        self.assertNotIn('backup.json', reply)
+
+    def test_vendor_container_reviews_optional_app_and_driver_independently(self):
+        vendor = r'C:\Program Files (x86)\NVIDIA Corporation'
+        apps = [
+            {'name': name, 'location': vendor + '\\' + child, 'location_verified': True,
+             'uninstall_available': True, 'uninstall_string': 'test'}
+            for name, child in [('Vendor Control Center', 'Control Center'), ('Vendor Driver', 'Device Driver')]
+        ]
+        names = {'Program Files (x86)/NVIDIA Corporation/Control Center/control.exe': 30,
+                 'Program Files (x86)/NVIDIA Corporation/Device Driver/device.sys': 20}
+        report = self.review(names, vendor, drive='C:', apps=apps)
+        self.assertEqual(report['target']['verdict'], 'Needs review')
+        by_path = {row['path']: row for row in report['items']}
+        optional = by_path[vendor + r'\Control Center']
+        driver = by_path[vendor + r'\Device Driver']
+        self.assertEqual(optional['verdict'], 'Removable with conditions')
+        self.assertIn('Installed apps', optional['removal_route'])
+        self.assertIn('may stop working', optional['impact'])
+        self.assertEqual(driver['verdict'], 'Keep')
+        self.assertIsNone(driver['removal_route'])
+
+        tools = ToolRegistry(ScanEvidence(scan(names, drive='C:')), None)
+        with patch('sage.services.tool_registry.registered_service_images', return_value=([], True)):
+            options = tools._optional_applications(vendor, None, applications=apps)
+        self.assertEqual([option['name'] for option in options], ['Vendor Control Center'])
+        self.assertFalse(tools._uninstall_actions)
+
+    def test_shared_install_root_and_registered_service_do_not_offer_uninstall(self):
+        path = r'E:\Mixed\Editor'
+        install = {'location': path, 'location_verified': True, 'uninstall_available': True,
+                   'uninstall_string': 'test'}
+        apps = [{**install, 'name': name} for name in ('Editor', 'Add-on')]
+        names = {'Mixed/Editor/editor.exe': 20}
+        shared = self.review(names, path, apps=apps)
+        self.assertEqual(shared['target']['verdict'], 'Keep')
+        self.assertIsNone(shared['target']['removal_route'])
+        service = self.review(names, path, apps=apps[:1], services=([(path + r'\editor.exe', 'EditorSvc')], True))
+        self.assertEqual(service['target']['verdict'], 'Keep')
+        self.assertIn('EditorSvc', service['target']['impact'])
+
+    def test_review_distinguishes_launcher_game_from_an_unverified_folder(self):
+        path = r'E:\Games\steamapps\common\Racer'
+        names = {'Games/steamapps/common/Racer/game.exe': 30}
+        self.assertEqual(self.review(names, path)['target']['verdict'], 'Needs review')
+        names['Games/steamapps/appmanifest_123.acf'] = 1
+        game = self.review(names, path)['target']
+        self.assertEqual(game['verdict'], 'Keep')
+        self.assertIsNone(game['removal_route'])
+        game = self.review(names, path.replace('E:', 'C:', 1), drive='C:')['target']
+        self.assertEqual(game['verdict'], 'Removable with conditions')
+        self.assertIn('If Steam lists this exact game', game['removal_route'])
+        self.assertIn('Check local saves and mods', game['impact'])
+
+    def test_windows_cleanup_and_cloud_files_get_different_verdicts(self):
+        names = {'Windows/Temp/cache.tmp': 10, 'Windows/System32/main.dll': 20,
+                 'Users/Ada/OneDrive/Downloads/archive.zip': 50, 'Users/Ada/Downloads/setup.msi': 40}
+        with patch.dict('os.environ', {'SystemRoot': r'C:\Windows'}):
+            expected = [
+                (r'C:\Windows\Temp', 'Removable with conditions', 'Temporary files'),
+                (r'C:\Windows\System32', 'Keep', None),
+                (r'C:\Users\Ada\OneDrive\Downloads\archive.zip', 'Needs review', None),
+                (r'C:\Users\Ada\Downloads\setup.msi', 'Needs review', None),
+            ]
+            for path, verdict, route in expected:
+                with self.subTest(path=path):
+                    row = self.review(names, path, drive='C:')['target']
+                    self.assertEqual(row['verdict'], verdict)
+                    if route:
+                        self.assertIn(route, row['removal_route'])
+                    else:
+                        self.assertIsNone(row['removal_route'])
+
+    def test_app_managed_downloads_and_private_profile_get_separate_verdicts(self):
+        names = {
+            'Users/Ada/.ollama/models/blobs/data': 10,
+            'Users/Ada/AppData/Local/Google/Chrome/User Data/Default/Cache/data': 8,
+            'Users/Ada/AppData/Roaming/Mozilla/Firefox/Profiles/default/logins.json': 3,
+            'Users/Ada/.ssh/id_ed25519': 1,
+        }
+        for path, verdict, detail in (
+            (r'E:\Users\Ada\.ollama\models', 'Removable with conditions', 'installed model list'),
+            (r'E:\Users\Ada\AppData\Local\Google\Chrome\User Data\Default\Cache',
+             'Removable with conditions', 'browser settings'),
+            (r'E:\Users\Ada\AppData\Roaming\Mozilla\Firefox\Profiles\default\logins.json',
+             'Needs review', 'saved Firefox passwords'),
+            (r'E:\Users\Ada\.ssh\id_ed25519', 'Needs review', 'lose access'),
+        ):
+            with self.subTest(path=path):
+                row = self.review(names, path)['target']
+                self.assertEqual(row['verdict'], verdict)
+                self.assertIn(detail, row['impact'] + (row['removal_route'] or ''))
+
+    def test_ranked_drive_pages_keep_deep_routes_and_folder_review_separate(self):
+        names = {'Windows/SoftwareDistribution/Download/payload.bin': 1000,
+                 'Users/Ada/.ollama/models/blobs/model': 1500}
+        names.update({f'Apps/Tool{i}/app.exe': 300 - i for i in range(11)})
+        apps = [{'name': f'Tool{i}', 'location': fr'C:\Apps\Tool{i}', 'location_verified': True,
+                 'uninstall_available': True, 'uninstall_string': 'fixture'} for i in range(11)]
+        def unavailable(_):
+            raise RuntimeError('Controlled model failure')
+
+        assistant = DriveAssistant(scan(names, drive='C:'), OllamaClient(transport=unavailable))
+        with patch.dict('os.environ', {'SystemRoot': r'C:\Windows'}), \
+             patch.object(assistant.evidence, '_installed_applications', return_value=apps), \
+             patch('sage.platform.windows.drives.get_disk_space', return_value=(100000, 20000, 80000)), \
+             patch('sage.services.tool_registry.registered_service_images', return_value=([], True)), \
+             patch('sage.services.deletion_review.registered_service_images', return_value=([], True)):
+            first = assistant.ask('Assess the scanned drive', workflow='assess')
+            self.assertIn('1–10 of 13', first)
+            self.assertEqual(first.count('Verified findings for'), 1)
+            self.assertEqual(assistant.last_timings['model_calls'], 0)
+            self.assertIn(r'C:\Users\Ada\.ollama\models', first)
+            self.assertIn('Windows Update stores downloaded update packages', first)
+            self.assertNotIn('Direct entries reviewed', first)
+            self.assertEqual(assistant.reply_actions[0]['label'], 'Show more')
+            details = assistant.ask('show drive folder review')
+            self.assertIn('Direct entries reviewed', details)
+            self.assertNotIn('Removal options by disk space', details)
+            second = assistant.ask('show more cleanup candidates')
+            self.assertIn('11–13 of 13', second)
+            self.assertNotIn(r'C:\Users\Ada\.ollama\models', second)
+            self.assertFalse(assistant.reply_actions)
+            self.assertEqual(assistant.last_timings['model_calls'], 0)
+
+    def test_scoped_remaining_entries_display_in_one_reply_and_exclude_protected(self):
+        scope = r'C:\Program Files'
+        names = {f'Program Files/Unverified{i:02d}/app.exe': 500 - i for i in range(26)}
+        names.update({'Program Files/Catalogued/needed.dat': 1000,
+                      'Program Files/ServiceOwner/worker.exe': 900})
+        service = (scope + r'\ServiceOwner\worker.exe', 'FixtureService')
+        self.store.record(scope + r'\Catalogued\needed.dat', reason='Required data', source='policy')
+        assistant = DriveAssistant(scan(names, drive='C:'), OllamaClient(transport=lambda _: {
+            'message': {'content': '{"goal":"cleanup_inventory"}'}}))
+        with patch.object(assistant, '_sensitive_store', return_value=self.store), \
+             patch.object(assistant.evidence, '_installed_applications', return_value=[]), \
+             patch('sage.services.deletion_review.registered_service_images', return_value=([service], True)):
+            overview = assistant.ask(fr'What can I delete in {scope}?')
+            self.assertIn('No supported uninstall route was verified', overview)
+            self.assertNotIn('Show remaining entries', [action['label'] for action in assistant.reply_actions])
+            self.assertEqual(assistant.last_timings['model_calls'], 1)
+            full = assistant.ask('show deletion details')
+            self.assertIn('FixtureService', full)
+            self.assertIn('catalogued sensitive descendant', full)
+            self.assertEqual(assistant.last_timings['model_calls'], 0)
+        for number in range(26):
+            self.assertIn(f'Unverified{number:02d}', overview)
+        self.assertIn('registration data does not identify its owner', overview)
+        self.assertIn('**Inside:** 1 direct entry, including `app.exe`', overview)
+        self.assertNotIn('Uninstall it via Settings', overview)
+        self.assertNotIn('ServiceOwner', overview)
+        self.assertNotIn('Catalogued', overview)
+
+    def test_cached_candidates_use_updated_sizes_and_protection(self):
+        normal = r'C:\Users\Ada\.ollama\models'
+        linked = r'C:\Users\Other'
+        evidence = ScanEvidence(scan({
+            'Users/Ada/.ollama/models/blobs/model': 1000,
+            'Users/Other/.ollama/models/blobs/model': 2000,
+        }, drive='C:'))
+        evidence.result.records[evidence.inspect(linked)['frn']].attributes |= 0x400
+        evidence.result.sizes_complete = False
+        def ranked():
+            return review_contents(evidence, 'C:\\', ToolRegistry._removal_assessment,
+                                   store=self.store, apps=[], services=([], True),
+                                   include_ranked=True)['ranked_cleanup']
+
+        self.assertEqual([(row['path'], row['allocated']) for row in ranked()], [(normal, None)])
+        locations = evidence.cleanup_route_locations
+        evidence.result.sizes_complete = True
+        self.assertEqual([(row['path'], row['allocated']) for row in ranked()], [(normal, 1000)])
+        self.store.record(normal, reason='Required by this workstation', source='policy')
+        self.assertEqual(ranked(), [])
+        self.assertIs(evidence.cleanup_route_locations, locations)
+
+    def test_ranked_inventory_cannot_restore_catalog_protected_legacy_candidate(self):
+        cache = r'C:\Users\Ada\AppData\Local\Google\Chrome\User Data\Default\Cache'
+        records = {
+            'Users/Ada/AppData/Local/Google/Chrome/User Data/Default/Cache/data': 100 * 1024**2,
+            'Users/Ada/AppData/Local/Google/Chrome/User Data/Profile 1/Cache/data': 50 * 1024**2,
+        }
+        self.store.record(cache + r'\data', reason='Required by policy', source='policy')
+        assistant = DriveAssistant(scan(records, drive='C:'))
+        with patch.object(assistant, '_sensitive_store', return_value=self.store), \
+             patch('sage.services.sensitive_store.SensitiveStore', return_value=self.store), \
+             patch('sage.platform.windows.drives.get_disk_space', return_value=(1000, 500, 500)):
+            assistant._removal_report(r'C:\Users\Ada', contents=True)
+            scoped = assistant._contents_review[2]
+            drive = assistant.tools.drive_assessment()['evidence']['cleanup']['contents_review']
+        for report in (scoped, drive):
+            paths = [row['path'] for row in report['removal_options']]
+            self.assertNotIn(cache, paths)
+            self.assertTrue(any('Profile 1' in path for path in paths))
+
+    def test_legacy_cleanup_excludes_candidates_below_junctions(self):
+        from sage.services.cleanup import find_cleanup_suggestions
+
+        result = scan({
+            'Users/Ada/AppData/Local/Temp/junk.tmp': 100 * 1024**2,
+            'Users/Ben/AppData/Local/Temp/junk.tmp': 100 * 1024**2,
+        }, drive='C:')
+        evidence = ScanEvidence(result)
+        ancestor = evidence.inspect(r'C:\Users\Ada\AppData')
+        result.records[ancestor['frn']].attributes |= 0x400
+        paths = [item.path for item in find_cleanup_suggestions(result)]
+        self.assertEqual(paths, [r'C:\Users\Ben\AppData\Local\Temp'])
 
 
 if __name__ == '__main__':

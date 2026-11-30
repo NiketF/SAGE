@@ -105,7 +105,7 @@ The current improvements reduce parser allocations and block copies, use a C bat
 
 - Windows 10 or 11 and an NTFS fixed drive.
 - Administrator approval for raw volume access.
-- **64-bit CPython 3.11 or 3.15** with Tcl/Tk to use the included compiled parser.
+- **64-bit CPython 3.11 or 3.15** to use the included compiled parser.
 - [Ollama for Windows](https://ollama.com/download/windows) and the `qwen3.5:4b` model for conversational AI.
 
 Python 3.11 or newer can run the source application. The included binaries target **CPython 3.11 and 3.15 on Windows x64**. Other Python versions use the Python parser unless you build a matching compiled parser.
@@ -115,6 +115,7 @@ Python 3.11 or newer can run the source application. The included binaries targe
 Download and extract the [source ZIP](https://github.com/NiketF/SAGE/archive/refs/heads/main.zip), open PowerShell in the extracted folder, and run:
 
 ```powershell
+python -m pip install .
 python -B .\run_sage.py
 ```
 
@@ -123,10 +124,11 @@ Or clone the repository:
 ```powershell
 git clone https://github.com/NiketF/SAGE.git
 cd SAGE
+python -m pip install .
 python -B .\run_sage.py
 ```
 
-Approve the administrator prompt, select a drive, and scan. The default parser selection uses the compiled component when it is installed and the Python parser when it is absent. The standard source launch does not require installing a Python package.
+SAGE opens in Qt by default. Approve the administrator prompt, select a drive, and scan. The default parser selection uses the compiled component when it is installed and the Python parser when it is absent.
 
 ### Enable the local AI assistant
 

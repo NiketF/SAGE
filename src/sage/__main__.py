@@ -6,6 +6,7 @@ import os
 import sys
 import traceback
 from datetime import datetime
+from importlib.util import find_spec
 from pathlib import Path
 
 from .platform.windows.admin import is_admin, relaunch_as_admin
@@ -63,6 +64,8 @@ def main() -> int:
         )
         if os.name != "nt":
             raise RuntimeError("SAGE is a Windows-only NTFS application.")
+        if find_spec("PySide6") is None:
+            raise RuntimeError("The Qt runtime is required. Run python -m pip install . from the SAGE source folder.")
         if not is_admin():
             _log("requesting UAC elevation")
             if relaunch_as_admin():
@@ -71,18 +74,9 @@ def main() -> int:
             raise RuntimeError("Administrator access is required to read NTFS MFT data.")
 
         _log("elevated process importing UI")
-        if "--qt" in sys.argv[1:]:
-            from .ui.qt_application import run
+        from .ui.qt_application import run
 
-            return run()
-
-        from .ui.application import SageApplication
-
-        app = SageApplication()
-        _log("UI created; entering main loop")
-        app.mainloop()
-        _log("UI main loop ended")
-        return 0
+        return run()
     except Exception:
         details = traceback.format_exc()
         _show_fatal_error(details)

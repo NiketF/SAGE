@@ -81,6 +81,7 @@ class ScanEvidence:
         self._summary: dict | None = None
         self._role_cache: dict[str, tuple[float, dict]] = {}
         self._applications: tuple[float, list[dict]] | None = None
+        self.cleanup_route_locations: tuple[tuple[int, str], ...] | None = None
 
     def _installed_applications(self, *, full=False) -> list[dict]:
         """Cache local install records; an absent record never proves an app unused."""
@@ -203,10 +204,9 @@ class ScanEvidence:
             if record is None or frn in result.unresolved_frns:
                 gaps += 1
                 continue
-            if complete:
-                name = record.name.casefold()
-                if name in marker_names:
-                    role_markers.setdefault(name, frn)
+            name = record.name.casefold()
+            if name in marker_names:
+                role_markers.setdefault(name, frn)
             for mask, label in ((1,'read_only_attribute'),(2,'hidden'),(4,'system'),
                                 (0x200,'sparse'),(0x400,'reparse_point'),(0x800,'compressed'),
                                 (0x1000,'offline'),(0x4000,'encrypted')):
@@ -249,8 +249,7 @@ class ScanEvidence:
                                 else 'Bounded tree inspection is incomplete.') if partial
                                 else 'All reachable retained records in this item were inspected.',
                    'limits':'No active-use, backup, runtime dependency, access-permission or content verification.'}
-        if complete:
-            summary['role_markers'] = [result.path_for(frn) for frn in role_markers.values()]
+        summary['role_markers'] = [result.path_for(frn) for frn in role_markers.values()]
         if root.is_directory:
             counts = result.stats.get(root.frn)
             if counts is not None:
@@ -267,7 +266,7 @@ class ScanEvidence:
             self._tree_cache = cache
         return summary
 
-    def explanation_hierarchy(self, path: str, *, cancelled=None) -> dict:
+    def explanation_hierarchy(self, path: str, *, complete=None, cancelled=None) -> dict:
         """Aggregate the retained subtree and use the whole verified parent chain.
 
         Only representative names and usage clues are sent to the model.
@@ -294,7 +293,10 @@ class ScanEvidence:
             parents.append(parent)
             if current.attributes & 0x400:
                 return {'parents': parents, 'coverage': 'A linked parent prevents a subtree review.'}
-        summary = self.tree_summary(path, complete=True, cancelled=cancelled)
+        if complete is None:
+            counts = result.stats.get(item['frn'])
+            complete = item['kind'] == 'file' or (counts is not None and counts[1] + counts[2] <= 20_000)
+        summary = self.tree_summary(path, complete=complete, cancelled=cancelled)
         if 'error' in summary:
             return summary
         return {
@@ -305,11 +307,12 @@ class ScanEvidence:
             'files_observed': summary['files_observed'],
             'subfolders_observed': summary['subfolders_observed'],
             'file_types': [
-                {'extension': row['extension'], 'example_path': row['example_path']}
-                for row in summary['file_types']
+                {'extension': row['extension'], 'example_path': row['example_path'],
+                 'parent_path': ntpath.dirname(row['example_path'])}
+                for row in summary['file_types'] if row.get('example_path')
             ],
             'subfolder_examples': summary['subfolder_examples'],
-            'role_markers': summary['role_markers'],
+            'role_markers': summary.get('role_markers', []),
             'unfollowed_links': summary['unfollowed_links'],
         }
 

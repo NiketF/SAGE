@@ -123,8 +123,7 @@ class StreamTests(unittest.TestCase):
 
     def test_mixed_results_are_visible_before_explanation_generation(self):
         visible=[];calls=[]
-        plan={'intent':'assessment','subject':None,'scope':'Work','lookup':'search_files',
-              'operation':'new','result_number':None,'args':{'category':'presentations'}}
+        plan={'goal':'mixed','scope':'Work','match':'all','types':['presentations']}
         raw=json.dumps(self.response(purpose='Slides and notes',answer='Review their use before removal.'))
         def chat(messages,on_token=None,**kwargs):
             calls.append(1)

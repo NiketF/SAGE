@@ -35,6 +35,9 @@ def scan_ntfs(
         if timings is not None:
             timings.update(status='cancelled' if isinstance(exc, InterruptedError) else 'failed',
                            error_type=type(exc).__name__)
+            if isinstance(exc, OSError):
+                timings.update(winerror=getattr(exc, 'winerror', None),
+                               winapi=getattr(exc, 'winapi', None), error_message=str(exc))
             write_scan_timings(timings)
         raise
     if timings is not None:

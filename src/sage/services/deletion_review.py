@@ -6,15 +6,30 @@ An absent catalog entry is a review item, never a safety clearance.
 from __future__ import annotations
 
 import ntpath
+import re
 import sqlite3
+from time import monotonic
 from contextlib import closing
 from pathlib import Path
 
 from .known_folders import describe
+from .cleanup import contains_software_payload
 from .driver_protection import contains_driver_files, driver_related
-from ..platform.windows.delete_access import registered_service_images
+from ..platform.windows.delete_access import (
+    personal_folders, personal_storage_path, recycle_bin_path, registered_service_images, windows_system_path,
+)
+from .profile import version_info
 
 PAGE_SIZE = 24
+_PROJECT_MARKERS = {
+    'pyproject.toml': ('Python project', 'Python tools use this file for project settings and build configuration.'),
+    'requirements.txt': ('Python dependency setup', 'This file usually lists the packages a Python environment needs.'),
+    'package.json': ('Node.js project', 'Node.js tools use this file for package details, dependencies and script definitions.'),
+    'cargo.toml': ('Rust project', 'Cargo uses this manifest for Rust package details and dependencies.'),
+    'go.mod': ('Go project', 'Go uses this file to identify the module and record its dependencies.'),
+    'pom.xml': ('Maven project', 'Maven uses this file to configure the project build and dependencies.'),
+    '.git': ('Git working tree', 'This is Git repository metadata.'),
+}
 
 
 def catalog_snapshot(store):
@@ -42,12 +57,12 @@ def _role(evidence, item):
     if any(part in {'.venv', 'venv', 'node_modules', 'site-packages'} for part in parts):
         return ('Path suggests a development environment or dependency directory.',
                 'Deletion can break imports, tools and builds. Verify a reproducible dependency setup and preserve local changes first.')
-    if name in {'.ssh', '.aws', '.azure', 'credentials', 'secrets'}:
+    if {'.ssh', '.aws', '.azure'} & set(parts) or name in {'credentials', 'secrets', '.env'}:
         return ('Name suggests credentials or connection settings; contents were not read.',
                 'Deletion may lose access or configuration. Keep until recovery and replacement credentials are confirmed.')
     if item['kind'] == 'folder' and parts[-3:] == ['appdata', 'local', 'ollama']:
-        return ('Ollama uses this folder for logs and downloaded updates.',
-                'Deleting it can lose troubleshooting history and downloaded updates. Removing Ollama itself stops local AI requests from tools and projects that use it. Review logs and updates separately, or use Installed apps to remove Ollama.')
+        return ('Ollama can use this location for logs and downloaded updates. The scan does not establish what every child stores.',
+                'Deleting the folder removes its local data. This can lose troubleshooting history or interrupt a pending update if those files are present.')
     if len(parts) >= 4 and parts[-4:-1] == ['appdata', 'local', 'ollama']:
         if name.startswith(('app', 'server', 'upgrade')) and name.endswith('.log'):
             purpose = 'desktop app' if name.startswith('app') else 'local server' if name.startswith('server') else 'updater'
@@ -62,11 +77,21 @@ def _role(evidence, item):
     if '.ollama' in parts:
         return ('This path is inside Ollama’s usual user data area, which can hold model downloads and configuration.',
                 'Deleting model data can stop projects from loading those models until they are downloaded or restored. Review which models your projects use first.')
+    if item['kind'] == 'folder' and parts[-3:-1] == ['steamapps', 'common']:
+        return ('Folder in a conventional Steam library location.',
+                'Removing local game files may require reinstalling the game. Check the Steam library and preserve local saves or mods first.')
     known = describe(path)
     if known and not known.get('inside'):
         return (known['what'], known['advice'])
+    if item['kind'] == 'file' and name in _PROJECT_MARKERS:
+        return (_PROJECT_MARKERS[name][1],
+                'Removing this configuration can break builds, setup or tools that read it.')
     suffix = ntpath.splitext(name)[1]
     types = (
+        ({'.pst', '.ost'}, 'Outlook mailbox data, inferred from its extension.',
+         'Deleting it can lose local mail or require a server resync. Verify the mailbox and any local archive first.'),
+        ({'.vhd', '.vhdx', '.vmdk'}, 'Virtual disk, inferred from its extension.',
+         'Deleting it can lose the files and applications inside the disk. Verify the owning VM, container or WSL distribution.'),
         ({'.exe', '.dll', '.sys', '.com'}, 'Program or library file, inferred from its extension.',
          'Deleting it can stop its application, service or device component from working. Use the owning software removal method.'),
         ({'.bat', '.cmd', '.ps1', '.py', '.js', '.ts', '.sh', '.c', '.cpp', '.h', '.rs', '.java'},
@@ -89,16 +114,17 @@ def _role(evidence, item):
         if suffix in extensions and item['kind'] == 'file':
             return role, impact
     if item['kind'] == 'drive':
-        return ('Volume root. Its folders can contain programs, system data and personal files.',
-                'Review the individual folders below.')
+        if windows_system_path(path, include_ancestors=True):
+            return ('This volume contains the active Windows installation.',
+                    'Removing Windows system files can prevent Windows from starting. Wiping the volume would also remove local apps and personal files stored there. Review individual items instead.')
+        return ('This is the root of the scanned volume.',
+                'Wiping the volume would remove the files stored here and can break apps or workflows that reference them. Review individual items instead.')
     if item['kind'] == 'folder':
         records = evidence.result.records
         children = evidence.result.children.get(item['frn'], ())
         names = {records[frn].name.casefold() for frn in children if frn in records}
-        markers = {'pyproject.toml': 'Python project', 'requirements.txt': 'Python dependency setup',
-                   'package.json': 'Node.js project', 'cargo.toml': 'Rust project',
-                   'go.mod': 'Go project', 'pom.xml': 'Maven project', '.git': 'Git working tree'}
-        detected = [f'{role} (observed `{marker}`)' for marker, role in markers.items() if marker in names]
+        detected = [f'{role} (observed `{marker}`)' for marker, (role, _) in _PROJECT_MARKERS.items()
+                    if marker in names]
         if detected:
             return ('Project folder: ' + '; '.join(detected) + '.',
                     'Deleting it loses source, local changes and project configuration. Preserve required code, repository state and a reproducible environment first.')
@@ -110,8 +136,154 @@ def _role(evidence, item):
             'Deletion loses this copy and can break anything that reads or references it. Identify its owner and recovery options first.')
 
 
+def shared_component(path, *app_names):
+    """Identify conventional shared component locations and registered runtime names."""
+    parts = [part for part in ntpath.splitdrive(ntpath.normcase(ntpath.normpath(path)))[1].split('\\') if part]
+    if parts[:2] == ['program files', 'windowsapps'] and len(parts) > 2:
+        if parts[2].startswith(('microsoft.vclibs', 'microsoft.windowsappruntime')):
+            return True
+    if parts and parts[0] in {'program files', 'program files (x86)'}:
+        if parts[1:2] == ['common files'] or parts[1:3] == ['microsoft', 'edgewebview']:
+            return True
+    return any(re.search(r'\bmicrosoft (?:visual c\+\+.*redistributable|edge webview2 runtime)\b', name, re.I)
+               for name in app_names if name)
+
+
+def _path_purpose(parts, *, windows, registered, synced):
+    """Use both the name and its parent hierarchy for a concise role description."""
+    if not parts:
+        return None
+    name = parts[-1]
+    installed = parts[0] in {'program files', 'program files (x86)'}
+    if installed and parts[1:3] == ['microsoft', 'edgewebview'] and name == 'msedgewebview2.exe':
+        return 'Apps use this WebView2 program to show web pages and sign-in screens inside their windows.'
+    if installed and parts[1:4] == ['microsoft office', 'root', 'office16'] and name == 'winword.exe':
+        return 'This program starts Microsoft Word.'
+    if parts[:2] == ['program files', 'windowsapps'] and len(parts) > 3 and parts[2].startswith('microsoft.vclibs'):
+        return 'Some packaged Windows apps use this shared Visual C++ library to run.'
+    if installed and parts[1:] == ['microsoft vs code'] and registered:
+        return 'This is the installation folder for Visual Studio Code, a code editor.'
+    if len(parts) == 9 and parts[0] == 'users' and parts[2:7] == [
+            'appdata', 'roaming', 'mozilla', 'firefox', 'profiles']:
+        if name in {'key4.db', 'logins.json'}:
+            return ('Firefox uses this database to store the key it needs to read saved passwords.' if name == 'key4.db' else
+                    'Firefox stores saved login entries in this file.')
+    if len(parts) == 9 and parts[0] == 'users' and parts[2:7] in (
+            ['appdata', 'local', 'google', 'chrome', 'user data'],
+            ['appdata', 'local', 'microsoft', 'edge', 'user data']):
+        if name in {'cache', 'code cache', 'gpucache'}:
+            return 'The browser stores parts of websites here so they can load faster next time.'
+    if synced and name.endswith('.xlsx'):
+        return 'The extension indicates a spreadsheet. Its location suggests that OneDrive may sync it.'
+    if windows and parts[1:3] == ['system32', 'config'] and name == 'system':
+        return 'Windows uses this registry file to load system settings.'
+    if windows and parts[1:2] == ['installer'] and name.endswith(('.msi', '.msp')):
+        return 'This is a cached package Windows Installer uses to update, repair or remove installed software.'
+    if windows and parts[1:4] == ['system32', 'driverstore', 'filerepository'] and name.endswith('.inf'):
+        return 'Windows uses this setup file when it installs or configures a device driver.'
+    if parts[:4] == ['programdata', 'microsoft', 'windows defender', 'platform'] and name == 'msmpeng.exe':
+        return 'This program is part of Microsoft Defender Antivirus and helps scan the PC for threats.'
+    if windows and parts == ['windows', 'softwaredistribution', 'download']:
+        return 'Windows Update stores downloaded update packages here before installing them.'
+    if len(parts) == 4 and parts[0] == 'users' and parts[2:] == ['.ollama', 'models']:
+        return 'Ollama keeps downloaded local AI models in this folder.'
+    if parts[-3:-1] == ['steamapps', 'common']:
+        return 'This folder is in a Steam library, where Steam keeps game installation files.'
+    if parts == ['windows.old']:
+        return 'This folder contains files from the previous installation of Windows.'
+    return None
+
+
+def _supported_cleanup(evidence, entry, parts):
+    """Return a conditional route and consequence for a recognized cleanup scope."""
+    path = entry['path']
+    relative = '\\'.join(parts)
+    if windows_system_path(evidence.result.volume.drive + '\\', include_ancestors=True):
+        windows_items = {
+            'windows.old': "If you remove it, you won't be able to go back to the previous version of Windows.",
+            'windows\\temp': 'Cleaning eligible temporary files can discard files left by setup or maintenance.',
+            'windows\\softwaredistribution\\download': 'Windows may need to download update files again.',
+            'windows\\minidump': 'Removing dumps loses evidence for diagnosing past crashes.',
+            'windows\\memory.dmp': 'Removing the dump loses evidence for diagnosing the crash.',
+            'windows\\livekernelreports': 'Removing reports loses evidence for diagnosing device or kernel problems.',
+        }
+        if relative in windows_items:
+            return ('Use Settings > System > Storage > Temporary files if Windows offers this item.',
+                    windows_items[relative])
+    if len(parts) == 5 and parts[0] == 'users' and parts[2:] == ['appdata', 'local', 'temp']:
+        return ('Use Windows Temporary files cleanup for eligible files.',
+                'Review current work first. Applications may still use some temporary files.')
+    if entry['kind'] == 'folder' and len(parts) >= 7 and parts[0] == 'users' and parts[2:4] == ['appdata', 'local']:
+        profile_path = '\\'.join(parts[4:])
+        if re.fullmatch(r'(?:google\\chrome|microsoft\\edge)\\user data\\[^\\]+\\(?:cache|code cache|gpucache)', profile_path):
+            return ('In the browser settings, select only Cached images and files when clearing browsing data.',
+                    'The browser may download site content again. Keep the whole profile and its saved data.')
+    if entry['kind'] == 'folder' and len(parts) >= 3 and parts[-3:-1] == ['steamapps', 'common']:
+        library = evidence.inspect(ntpath.dirname(ntpath.dirname(path)))
+        if library.get('kind') == 'folder' and not library.get('is_reparse_point'):
+            records = evidence.result.records
+            for frn in evidence.result.children.get(library['frn'], ()):
+                marker = records.get(frn)
+                if marker and not marker.is_directory and re.fullmatch(
+                        r'appmanifest_\d+\.acf', marker.name, re.I):
+                    return ('If Steam lists this exact game as installed, uninstall it in Steam Library.',
+                            'Removing the local game files makes it unavailable until reinstalled. Check local saves and mods first.')
+    if parts and parts[-1] == 'models' and len(parts) == 4 and parts[0] == 'users' and parts[2] == '.ollama':
+        return ('Check the installed model list in Ollama. Remove only a model you identify there using Ollama.',
+                'Tools that use that model can fail until it is downloaded again. Keep the model store itself.')
+    if len(parts) == 6 and parts[0] == 'users' and parts[2:] == ['appdata', 'local', 'pip', 'cache']:
+        return ('Confirm the location with pip and use its cache controls.',
+                'Future installations may download or rebuild packages again.')
+    return None
+
+
+def _cleanup_route_locations(evidence):
+    """Index possible route locations once per retained hierarchy."""
+    if evidence.cleanup_route_locations is not None:
+        return evidence.cleanup_route_locations
+
+    result = evidence.result
+    records = result.records
+    route_names = {'$recycle.bin', 'windows.old', 'temp', 'download', 'minidump',
+                   'memory.dmp', 'livekernelreports', 'cache', 'code cache', 'gpucache', 'models'}
+    locations = []
+    for record in records.values():
+        if record.name.casefold() not in route_names:
+            if not record.is_directory:
+                continue
+            parent = records.get(record.parent_frn)
+            if parent is None or parent.name.casefold() != 'common':
+                continue
+            library = records.get(parent.parent_frn)
+            if library is None or library.name.casefold() != 'steamapps':
+                continue
+        current = record
+        seen = set()
+        while current is not None and current.frn not in seen and not (
+                current.attributes & 0x400 or current.frn in result.unresolved_frns):
+            if current.frn == result.root_frn:
+                path = result.path_for(record.frn)
+                if path:
+                    locations.append((record.frn, path))
+                break
+            seen.add(current.frn)
+            current = records.get(current.parent_frn)
+    evidence.cleanup_route_locations = tuple(locations)
+    return evidence.cleanup_route_locations
+
+
+def review_service_snapshot(evidence):
+    """Reuse readable Windows registrations while assessing and paging one scan."""
+    snapshot = getattr(evidence, '_review_services', None)
+    if snapshot is None or snapshot[0] <= monotonic():
+        snapshot = (monotonic() + 30, registered_service_images())
+        evidence._review_services = snapshot
+    return snapshot[1]
+
+
 def review_contents(evidence, scope, policy_for, *, store=None, apps=None, services=None,
-                    offset=0, limit=PAGE_SIZE, changes=None):
+                    offset=0, limit=PAGE_SIZE, changes=None, include_ranked=False, exclude_kept=False,
+                    all_entries=False):
     """Review target and direct children; descendants remain separate review scopes.
 
     All direct entries, including hard links and small files, are reachable by
@@ -136,7 +308,7 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
     # A persisted restriction may describe a prior scan or an uninstalled app.
     # Resolve catalog paths through retained children without inspect's global
     # fallback; absent records must not become invented scanned descendants.
-    def retained(path):
+    def retained(path, *, skip_links=False):
         normalized = ntpath.normcase(ntpath.normpath(path))
         root = ntpath.normcase(evidence.result.volume.drive + '\\')
         if normalized == root.rstrip('\\') or normalized == root:
@@ -151,14 +323,56 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
                             and frn not in evidence.result.unresolved_frns), None)
             if current is None:
                 return False
+            if skip_links and records[current].attributes & 0x400:
+                return False
         return True
     relevant_catalog = [row for row in catalog if evidence.within(row['path'], item['path']) or evidence.within(item['path'], row['path'])]
     catalog = [row for row in relevant_catalog if retained(row['path'])]
     unverified_catalog = len(relevant_catalog) - len(catalog)
     applications = apps if apps is not None else evidence._installed_applications(full=True)
-    registrations, services_complete = services if services is not None else registered_service_images()
+    registrations, services_complete = services if services is not None else review_service_snapshot(evidence)
     within = evidence.within
+    secondary = not windows_system_path(evidence.result.volume.drive + '\\', include_ancestors=True)
     verified_apps = [app for app in applications if app.get('location_verified') and app.get('location')]
+    personal = personal_folders()
+    service_versions = {}
+
+    def executable_metadata(image):
+        if image not in service_versions:
+            service_versions[image] = (
+                version_info(image) if ntpath.splitext(image)[1].casefold() == '.exe'
+                and retained(image, skip_links=True) and evidence.inspect(image).get('kind') == 'file'
+                else {}
+            )
+        return service_versions[image]
+
+    def sampled_program(entry):
+        """Read at most two executable descriptions from nearby retained records."""
+        result = evidence.result
+        direct = result.children.get(entry['frn'], ())
+        candidates = list(direct[:24])
+        for frn in direct[:8]:
+            record = result.records.get(frn)
+            if record and record.is_directory and not record.attributes & 0x400:
+                candidates.extend(result.children.get(frn, ())[:8])
+        checked = 0
+        for frn in candidates:
+            record = result.records.get(frn)
+            if not record or record.is_directory or not record.name.casefold().endswith('.exe'):
+                continue
+            if frn in result.unresolved_frns or record.attributes & 0x400:
+                continue
+            path = result.path_for(frn)
+            if not path or driver_related(path, vendor_hints=False):
+                continue
+            info = executable_metadata(path)
+            description = ' '.join((info.get('FileDescription') or info.get('ProductName') or '').split())[:160]
+            if description and description.casefold() != record.name.casefold():
+                return {'name': record.name, 'description': description}
+            checked += 1
+            if checked == 2:
+                break
+        return None
 
     def explain(entry):
         path = entry['path']
@@ -171,9 +385,121 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
                         if within(image, path) or ntpath.normcase(image) == ntpath.normcase(path)]
         policy = policy_for(path)
         role, impact = _role(evidence, entry)
-        driver = driver_related(path, *(owner['name'] for owner in owners))
-        if owners and not driver and not entry.get('is_reparse_point'):
-            driver = contains_driver_files(evidence.result, entry['frn'])
+        path_key = ntpath.normcase(ntpath.normpath(path))
+        parts = [part for part in ntpath.splitdrive(path_key)[1].split('\\') if part]
+        exact_apps = [app for app in owners if ntpath.normcase(ntpath.normpath(app['location'])) == path_key]
+        nested_apps = [app for app in verified_apps if within(app['location'], path)
+                       and ntpath.normcase(ntpath.normpath(app['location'])) != path_key]
+        driver = driver_related(path, *(owner['name'] for owner in owners), vendor_hints=False)
+        application_area = policy['category'] == 'application_removal_review'
+        if application_area or exact_apps:
+            driver = driver or any(driver_related(image, name, vendor_hints=False) for image, name in dependencies)
+        package_area = parts[:2] == ['program files', 'windowsapps']
+        shared_runtime = shared_component(path, *(owner['name'] for owner in owners))
+        sensitive_windows = (
+            windows_system_path(path) and parts[1:2] in (
+                ['system32'], ['syswow64'], ['winsxs'], ['installer'], ['systemapps']
+            )
+            or parts[:3] == ['programdata', 'microsoft', 'windows defender']
+        )
+        if ((exact_apps or (application_area and dependencies)) and not driver and not entry.get('is_reparse_point')
+                and not (package_area or shared_runtime or managed or own or nested or sensitive_windows)):
+            driver = contains_driver_files(evidence.result, entry['frn'], vendor_hints=False)
+        route = None
+        contents_only = False
+        verdict = 'Needs review'
+        synced = any(part == 'onedrive' or part.startswith('onedrive - ') for part in parts)
+        personal_data = personal_storage_path(path, personal)
+        cleanup = None if entry.get('is_reparse_point') or personal_data else _supported_cleanup(evidence, entry, parts)
+        software_on_secondary = secondary and bool(
+            owners or nested_apps or dependencies
+            or ((cleanup or entry['kind'] == 'file') and contains_software_payload(evidence.result, entry['frn']))
+        )
+        recycle = recycle_bin_path(path)
+        protected = (driver or own or nested or managed or shared_runtime or sensitive_windows or recycle
+                     or policy['category'] == 'system_managed' or package_area)
+        software_products = set()
+        software_services = []
+        if (not secondary and dependencies and not protected and not personal_data and entry['kind'] == 'folder'
+                and not entry.get('is_reparse_point') and not windows_system_path(path)
+                and (application_area or exact_apps)):
+            for image, name in dependencies:
+                info = executable_metadata(image)
+                product = ' '.join((info.get('ProductName') or '').split())[:120]
+                publisher = (info.get('CompanyName') or '').strip()
+                if product and publisher and not driver_related(image, product, vendor_hints=False):
+                    software_products.add(product)
+                    software_services.append({'path': image, 'name': name})
+        if protected or software_on_secondary or (dependencies and not software_products):
+            verdict = 'Keep'
+        elif software_products:
+            role = 'A registered service here reports that it supports ' + ', '.join(sorted(software_products)[:3]) + '.'
+            impact = 'Deleting the folder directly can break that software and leave the service registered.'
+            if len(exact_apps) == 1 and not nested_apps and exact_apps[0].get('uninstall_string'):
+                route = 'If you no longer need this software, review its registered entry in Windows Installed apps.'
+            else:
+                impact += ' If you no longer need it, check the owning software’s removal instructions. An uninstall route for this folder is unverified.'
+        elif cleanup:
+            verdict = 'Removable with conditions'
+            route, impact = cleanup
+            contents_only = (entry['kind'] == 'folder' and parts != ['windows.old']
+                             and parts[-3:-1] != ['steamapps', 'common'])
+        elif policy['category'] == 'container_review_children':
+            verdict = 'Keep'
+        elif exact_apps and not personal_data and entry['kind'] == 'folder' and not entry.get('is_reparse_point'):
+            app = exact_apps[0]
+            if len(owners) == 1 and not nested_apps and app.get('uninstall_available') and app.get('uninstall_string'):
+                verdict = 'Removable with conditions'
+                route = 'Uninstall it through Windows Installed apps or its registered uninstaller. Keep the folder intact until then.'
+                if not services_complete:
+                    route += ' Some service records were unavailable. Check dependencies before uninstalling.'
+        elif owners and not entry.get('is_reparse_point'):
+            verdict = 'Keep'
+        elif '.git' in parts:
+            verdict = 'Keep'
+        if personal_data and verdict != 'Keep':
+            impact += ' Personal storage is excluded from cleanup.'
+        if recycle:
+            impact = 'Windows keeps items here so you can restore them. Emptying the Recycle Bin removes that option.'
+        if software_on_secondary and not protected:
+            impact += ' This location has evidence of installed software, a service, or runnable program files. Keep it out of cleanup.'
+        if shared_runtime:
+            role = 'This location can hold a shared application runtime or components.'
+            impact = 'Removing these files can break features in multiple apps. Keep the components together.'
+        elif sensitive_windows and not driver:
+            if parts[1:] == ['system32', 'config', 'system']:
+                impact = 'Windows uses this file to load system settings. Removing it can prevent Windows from starting.'
+            elif parts[1:3] == ['system32', 'config']:
+                impact = 'This is part of the Windows registry storage. Removing it can disrupt Windows settings, sign-in, or startup.'
+            elif parts[1:2] == ['installer']:
+                impact = 'Windows uses these files to repair, update, or uninstall installed apps. Removing them can break those operations.'
+            elif parts[1:2] == ['winsxs']:
+                impact = 'Windows uses these components for updates and repairs. Removing them can break both.'
+            elif parts[:3] == ['programdata', 'microsoft', 'windows defender']:
+                impact = 'Removing these files can disrupt Microsoft Defender and leave the PC without its normal protection.'
+            else:
+                impact = 'Removing these Windows files can stop a Windows feature from working.'
+        elif synced:
+            role = 'The path suggests a OneDrive folder. The scan does not verify current sync state.'
+            impact = 'Deleting a synced item can remove it from other devices. Check sync and use OneDrive Free up space if you want to keep the online copy.'
+            if verdict != 'Keep':
+                verdict, route = 'Needs review', None
+        if package_area and not shared_runtime:
+            impact = 'Windows manages installed packages here. Removing files directly can break the owning app. ' + impact
+        known = describe(path) if (application_area or software_on_secondary) and not route and not software_products else None
+        if known and impact == known['advice']:
+            impact = 'Deleting the files directly could break software that uses them.'
+        if nested_apps:
+            if not software_products and not owners:
+                role = 'This is a parent folder shared by registered software.'
+            impact += ' This folder contains registered installations. Review each app separately.'
+        elif (verdict == 'Needs review' and entry['kind'] == 'folder' and not exact_apps and not software_products
+              and policy['category'] == 'application_removal_review' and not entry.get('is_reparse_point')):
+            if role == 'An installed application.':
+                role = 'This folder is in an application install area. The available registration data does not identify its owner.'
+                impact = 'Removing its files directly could break any software that uses them.'
+            impact += ' No supported uninstall route was verified for this folder.'
+
         if driver:
             status = 'Keep for device support'
             role = 'The path, file type or app registration indicates a driver, driver package or related data.'
@@ -187,7 +513,8 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
             status = 'Workflow-sensitive repository metadata — keep with the project'
         elif policy['category'] == 'system_managed' or managed:
             status = 'System or managed component — use its supported management tools'
-            impact = policy['direct_action_guidance'] + ' ' + impact
+            if not sensitive_windows and not shared_runtime:
+                impact = policy['direct_action_guidance'] + ' ' + impact
         elif policy['category'] == 'container_review_children':
             status = 'Protected container — review children individually'
         else:
@@ -197,17 +524,47 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
             if not driver:
                 role += f" Part of the registered installation of {owner['name']} at `{owner['location']}`."
             if not driver and not managed and not dependencies and not nested and not own:
-                impact += f" Workflows that use {owner['name']} may stop working. Use its supported uninstaller to remove the entire app."
+                impact += f" Workflows that use {owner['name']} may stop working."
+                if not secondary and (route or not exact_apps):
+                    impact += " Use the app's supported uninstaller if you remove the app."
         if nested:
             impact += f" Contains {len(nested)} catalogued sensitive descendant(s), including " + ', '.join(f"`{row['path']}`" for row in nested[:3]) + '. Do not delete the whole folder.'
-        if dependencies:
+        if software_services:
+            locations = ', '.join(f"{service['name']} at `{service['path']}`" for service in software_services[:3])
+            impact += ' Registered service locations: ' + locations + '.'
+        elif dependencies:
             impact += ' Windows registers services or drivers here: ' + ', '.join(name for _, name in dependencies[:5]) + '. Removing their files can stop those components. Do not delete the whole folder.'
+        purpose = _path_purpose(parts, windows=windows_system_path(path), registered=bool(exact_apps),
+                                synced=synced)
+        if purpose and parts[4:7] == ['mozilla', 'firefox', 'profiles']:
+            impact = 'Removing it can make your locally saved Firefox passwords unavailable.'
+        elif purpose and parts[-1] == 'winword.exe':
+            impact = 'Removing it can stop Word from opening. Use Office repair if it is broken or Installed apps to remove the Office installation.'
+        elif purpose and parts[-1] == 'system':
+            impact = 'Removing this file can prevent Windows from starting.'
+        elif purpose and parts[1:2] == ['installer']:
+            impact = 'Removing it can prevent the affected app from updating, repairing, or uninstalling.'
+        elif purpose and exact_apps and route and parts[1:] == ['microsoft vs code']:
+            impact = 'Removing it takes away the installed editor. Keep any settings you need and make sure you have saved your work.'
         shared = entry.get('shared_storage') or {}
         if shared:
             impact += ' Storage is shared through hard links; removing this path may recover no space.'
+        child_records = evidence.result.records
+        direct = evidence.result.children.get(entry['frn'], ()) if not entry.get('is_reparse_point') else ()
+        examples = [child_records[frn].name + ('\\' if child_records[frn].is_directory else '')
+                    for frn in direct[:4] if frn in child_records and frn not in evidence.result.unresolved_frns]
+        program = (sampled_program(entry) if all_entries and application_area and direct and verdict == 'Needs review'
+                   and not (owners or nested_apps or software_services or personal_data) else None)
         return {'path': path, 'kind': entry['kind'], 'size': entry.get('allocated_display', 'pending'),
-                'status': status, 'role': role, 'impact': impact,
+                'status': status, 'verdict': verdict, 'removal_route': route, 'contents_only': contents_only,
+                'role': purpose or role, 'purpose': purpose, 'impact': impact,
                 'driver_related': driver, 'sensitive_descendants': len(nested), 'service_dependencies': len(dependencies),
+                'software_review': bool(software_products), 'personal_data': personal_data,
+                'software_services': software_services[:3],
+                'contents_examples': examples, 'contents_count': len(direct),
+                'registered_children': [app['name'] for app in nested_apps[:3]],
+                'program_evidence': program,
+                'installed_owner': {'name': owners[0]['name'], 'path': owners[0]['location']} if owners else None,
                 'read_only': True}
 
     ancestor_rows = [row for row in catalog if within(item['path'], row['path']) and ntpath.normcase(item['path']) != ntpath.normcase(row['path'])]
@@ -234,9 +591,14 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
     children.sort(key=order)
     offset = max(0, int(offset))
     limit = max(1, min(int(limit), PAGE_SIZE))
+    if all_entries:
+        limit = len(children)
     rows = []
     unresolved = 0
-    for frn in children[offset:offset + limit]:
+    page_end = offset
+    scan_limit = limit * 4 if exclude_kept else limit
+    for frn in children[offset:offset + scan_limit]:
+        page_end += 1
         if frn not in records:
             unresolved += 1
             continue
@@ -244,24 +606,171 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
         if 'error' in entry:
             unresolved += 1
         else:
-            rows.append(explain(entry))
-    next_offset = offset + limit if offset + limit < len(children) else None
+            row = explain(entry)
+            if not exclude_kept or (row['verdict'] != 'Keep' and not row['personal_data']):
+                rows.append(row)
+                if len(rows) == limit:
+                    break
+    next_offset = page_end if page_end < len(children) else None
+    ranked = []
+    if include_ranked:
+        for frn, path in _cleanup_route_locations(evidence):
+            if (not within(path, item['path']) or (changes and changes.affected(path))
+                    or any(within(path, row['path']) for row in catalog)):
+                continue
+            entry = item if frn == item['frn'] else evidence._entry(records[frn])
+            parts = [part for part in ntpath.splitdrive(ntpath.normcase(path))[1].split('\\') if part]
+            if _supported_cleanup(evidence, entry, parts):
+                reviewed = explain(entry)
+                if reviewed['verdict'] == 'Removable with conditions' and reviewed['removal_route']:
+                    ranked.append({**reviewed, 'allocated': entry.get('allocated_bytes')})
     return {'scope': item['path'], 'target': target, 'ancestors': ancestors, 'items': rows,
+            'ranked_cleanup': ranked,
+            **({'ranked_protected_paths': [row['path'] for row in catalog]} if include_ranked else {}),
             'offset': offset, 'next_offset': next_offset, 'direct_count': len(children),
-            'page_end': min(offset + limit, len(children)),
+            'all_entries': all_entries,
+            'page_end': min(page_end, len(children)), 'exclude_kept': exclude_kept,
             'skipped_scan_records': evidence.result.skipped_records,
             'unverified_catalog_paths': unverified_catalog,
             'unresolved_on_page': unresolved, 'catalog_available': catalog_available,
             'services_complete': services_complete, 'read_only': True}
 
 
+def service_location_links(rows):
+    """Offer Explorer navigation for a small set of verified service executables."""
+    by_path = {}
+    for row in rows:
+        for service in row.get('software_services', ()):
+            path = service['path']
+            by_path.setdefault(path, {'label': f"Show {service['name']} in Explorer", 'reveal_path': path})
+            if len(by_path) == 3:
+                return list(by_path.values())
+    return list(by_path.values())
+
+
+def brief_review(report, *, contents=False, explanation='', option_page=()):
+    """Lead with a plain-language answer and leave scan detail to the full review."""
+    target = report['target']
+    if contents:
+        options = report.get('removal_options', [])
+        candidates = [row for row in report['items'] if row['verdict'] == 'Removable with conditions']
+        route = target['removal_route']
+        decision = ('Yes, there are options to review.' if options or candidates or route else
+                    'No, I found no verified removal option here.')
+        lines = [f"**{decision}** I checked `{target['path']}`."]
+        if target.get('installed_owner'):
+            owner = target['installed_owner']
+            lines.append(f"This location belongs to **{owner['name']}** at `{owner['path']}`. {target['impact']}")
+        if explanation:
+            lines.append(explanation)
+        if route and not options:
+            lines.append(f"{target['impact']} {route}")
+        lines.extend(option_page)
+        if report.get('all_entries'):
+            listed = {ntpath.normcase(row['path']) for row in options}
+            remaining = [row for row in report['items'] if row['verdict'] != 'Keep' and not row['personal_data']
+                         and ntpath.normcase(row['path']) not in listed]
+            if remaining:
+                lines.append('**Remaining entries to review**')
+                lines.extend(_entry_review_text(row) for row in remaining)
+            elif not options and not candidates:
+                lines.append('No additional entries qualified for review in the retained scan.')
+            excluded = sum(row['verdict'] == 'Keep' or row['personal_data'] for row in report['items'])
+            if excluded:
+                lines.append(f'Excluded {excluded:,} protected or personal entries from these suggestions.')
+            if report['unresolved_on_page']:
+                lines.append(f"{report['unresolved_on_page']:,} direct entries could not be evaluated from the scan.")
+            if windows_system_path(target['path']):
+                lines.append('Use Windows Storage cleanup for the contents it offers. Removing system files directly can break Windows.')
+            return '\n\n'.join(lines)
+        if report.get('separate_listing') and report['direct_count']:
+            count = report['direct_count']
+            entries = 'entry' if count == 1 else 'entries'
+            lines.append(f'The scan found {count:,} direct {entries}. Use **Show folder review** to see each '
+                         'entry and why it is kept, needs review, or has a supported removal route.')
+            if target['kind'] == 'folder':
+                software = [row for row in report['items'] if row['software_review']][:3]
+                if software:
+                    lines.append('**Optional software to review**')
+                    lines.extend(f"- `{row['path']}` (disk allocation: {row['size']}). {row['role']} {row['impact']} "
+                                 f"{row['removal_route'] or ''}".rstrip() for row in software)
+                pending = [row for row in report['items'] if row['verdict'] == 'Needs review'
+                           and not row['software_review'] and not row['personal_data']][:3]
+                if pending:
+                    lines.append('**Other entries that need review**')
+                    lines.extend(f"- `{ntpath.basename(row['path'])}`. {row['role']} {row['impact']}" for row in pending)
+                lines.append('Use **Show remaining entries** for the list with entries marked Keep excluded. '
+                             'Review entries explain the impact before you decide whether to remove software.')
+        if not options:
+            for row in candidates[:2]:
+                lines.append(f"- **{ntpath.basename(row['path'])}** · {row['impact']} {row['removal_route']}")
+        if windows_system_path(target['path']) and not explanation:
+            lines.append('Use Windows Storage cleanup for the contents it offers. Removing Windows files directly can break startup or updates.')
+        return '\n\n'.join(lines)
+
+    verdict = target['verdict']
+    heading = {
+        'Keep': 'No. Keep this in place.',
+        'Needs review': "No, I can't recommend deleting it yet.",
+        'Removable with conditions': 'Yes, with the conditions below.',
+    }[verdict]
+    if recycle_bin_path(target['path']):
+        heading = 'No. Keep the Recycle Bin folder.'
+    if target.get('software_review'):
+        heading = 'Keep the folder intact. Consider removing the software if you no longer need it.'
+    if target['contents_only']:
+        heading = 'No. Keep the folder itself. You can review its contents for cleanup.'
+    lines = [f"**{heading}** `{target['path']}`"]
+    if explanation and not target.get('software_review'):
+        lines.append(explanation)
+    else:
+        lines.extend([target['purpose'] or target['role'], target['impact']])
+    if target['removal_route']:
+        lines.append(target['removal_route'])
+    return '\n\n'.join(lines)
+
+
+def _entry_review_text(row):
+    size = row['size'] if row['size'] not in {None, 'pending'} else 'size unavailable'
+    lines = [f"**`{row['path']}` ({size})**", f"**Verdict:** {row['verdict']}"]
+    names = row.get('contents_examples', ())
+    if names:
+        entries = 'entry' if row['contents_count'] == 1 else 'entries'
+        lines.append(f"**Inside:** {row['contents_count']:,} direct {entries}, including "
+                     + ', '.join(f'`{name}`' for name in names) + '.')
+    apps = row.get('registered_children', ())
+    program = row.get('program_evidence')
+    role = ('Contains registered software: ' + ', '.join(apps) + '.' if apps else row['role'])
+    if not (names and role.startswith('Folder containing')):
+        lines.append(f'**Purpose:** {role}')
+    if program:
+        lines.append(f"**Program evidence:** `{program['name']}` reports “{program['description']}” in its Windows file metadata.")
+    if apps and row['verdict'] == 'Needs review':
+        lines.append('**Impact:** Deleting this parent folder can break the listed installations. Check the individual app you want to remove.')
+    else:
+        lines.append(f"**Impact:** {row['impact']}")
+    if row['removal_route']:
+        lines.append(f"**Action:** {row['removal_route']}")
+    return '\n'.join(lines)
+
+
 def review_text(report):
     if 'error' in report:
         return report['error']
-    lines = ['**Contents and deletion impact review**',
-             'Entries are ordered by measured disk space, largest first. Absence from the sensitivity catalog does not establish safety.']
+    filtered = report.get('exclude_kept', False)
+    heading = '**Remaining entries and removal impact**' if filtered else '**Contents and deletion impact review**'
+    lines = [heading,
+             'Entries are ordered by measured disk space, largest first. These verdicts describe impact and cleanup routes. This review does not check Windows delete access.']
+    if filtered:
+        lines.append(f"Folder: `{report['target']['path']}`")
+        lines.append('Protected entries and personal storage are excluded. Review the impact and management route before removing software.')
+        if not report['items']:
+            if report['next_offset'] is None:
+                lines.append('No remaining entries matched in the entries reviewed on this page.')
+            else:
+                lines.append('No entries matched in this batch. More direct entries are available to review.')
     if not report['catalog_available']:
-        lines.append('The sensitivity catalog is unavailable or has not been created. Known location rules and readable registrations still apply.')
+        lines.append('The sensitivity catalog is unavailable. Its absence does not establish safety. Known location rules and readable registrations still apply.')
     if not report['services_complete']:
         lines.append('Some service or driver registrations could not be read; dependency coverage is incomplete.')
     if report['skipped_scan_records']:
@@ -270,11 +779,15 @@ def review_text(report):
         lines.append(f"The catalog also refers to {report['unverified_catalog_paths']} paths not verified in this retained scope. Refresh the scan to reconcile them; they are not listed as observed contents.")
     for ancestor in report['ancestors']:
         lines.append(f"Parent context: `{ancestor['path']}`. {ancestor['reason']} Each child is assessed separately.")
-    rows = [report['target']] + report['items'] if report['offset'] == 0 else report['items']
+    rows = [report['target']] + report['items'] if report['offset'] == 0 and not filtered else report['items']
     for row in rows:
+        if report.get('all_entries'):
+            lines.append(_entry_review_text(row))
+            continue
         size = row['size'] if row['size'] not in {None, 'pending'} else 'size unavailable'
         status = '' if row['status'].startswith('Not listed as sensitive') else f" {row['status'].rstrip('.')}."
-        lines.append(f"**`{row['path']}` ({size})**\n{row['role']} {row['impact']}{status}")
+        route = ' ' + row['removal_route'] if row['removal_route'] else ''
+        lines.append(f"**`{row['path']}` ({size}) — {row['verdict']}**\n{row['role']} {row['impact']}{route}{status}")
     hierarchy = report.get('hierarchy', {})
     if report['offset'] == 0 and hierarchy.get('subfolders_observed') and hierarchy.get('file_types'):
         examples = [entry['extension'] for entry in hierarchy['file_types'][:4]
@@ -282,6 +795,8 @@ def review_text(report):
         if examples:
             lines.append('File types across this folder and its subfolders include '
                          + ', '.join(f'`{extension}`' for extension in examples) + '.')
+            if hierarchy.get('coverage') == 'Bounded tree inspection is incomplete.':
+                lines.append('The file-type examples cover part of the folder tree.')
     total = report['direct_count']
     if total:
         end = report['page_end']
@@ -291,5 +806,10 @@ def review_text(report):
     if report['unresolved_on_page']:
         lines.append(f"{report['unresolved_on_page']} entries on this page have unresolved metadata and could not be explained.")
     if report['next_offset'] is not None:
-        lines.append('More direct entries remain. Ask "show more review items" for the next page, or ask about a specific nested folder.')
+        if filtered:
+            lines.append('Use Show more remaining entries to continue.')
+        elif report.get('separate_listing'):
+            lines.append('Use Show more folders for the next page, or ask about a specific nested folder.')
+        else:
+            lines.append('More direct entries remain. Ask "show more review items" for the next page, or ask about a specific nested folder.')
     return '\n\n'.join(lines)

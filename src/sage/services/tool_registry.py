@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 import heapq
 import ntpath
@@ -11,9 +12,10 @@ import time
 import re
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from datetime import datetime, timezone
-from ..platform.windows.delete_access import registered_service_images
+from ..platform.windows.delete_access import personal_folders, personal_storage_path, registered_service_images, windows_system_path
 from .known_folders import describe
 from .driver_protection import contains_driver_files, driver_related
+from .deletion_review import catalog_snapshot, review_service_snapshot, shared_component
 from .cleanup import find_cleanup_suggestions, CleanupSuggestion
 from .evidence import format_bytes
 
@@ -26,7 +28,8 @@ FACT_FIELDS=['size','logical_size','modified','files','folders','items','direct_
 def application_review_lines(apps):
     """Describe verified app registrations from a read-only review."""
     lines = []
-    optional = [app for app in apps if not app.get('services') and app.get('action') != 'inside_installation']
+    optional = [app for app in apps if app.get('action', 'review_for_uninstall') == 'review_for_uninstall'
+                and not app.get('services')]
     if optional:
         lines.append('**Apps to review for uninstall**')
         for app in optional:
@@ -42,6 +45,8 @@ def application_review_lines(apps):
         if app.get('action') == 'inside_installation':
             lines.append(f"This folder is inside the registered installation of **{app['name']}** "
                          f"at `{app['path']}`. Deleting individual files can stop the app from working.")
+        if app.get('protection_reason'):
+            lines.append(f"**Keep {app['name']} in place.** `{app['path']}`. {app['protection_reason']}")
         if app.get('services'):
             lines.append(f"**Keep {app['name']} in place.** Windows loads a service or driver from "
                          f"`{app['path']}` ({', '.join(app['services'][:5])}). Removing it can stop that component.")
@@ -50,38 +55,76 @@ def application_review_lines(apps):
     return lines
 
 
-REMOVAL_PAGE_SIZE = 16
+REMOVAL_PAGE_SIZE = 10
 
 
-def removal_options(apps, cleanup):
+def removal_options(apps, cleanup, reviewed=(), *, protected_paths=()):
     """Rank supported cleanup and uninstall options together by scan allocation."""
     rows = [dict(app) for app in apps if app.get('action', 'review_for_uninstall') == 'review_for_uninstall']
     rows.extend({'path': item.path, 'name': item.title, 'space': format_bytes(item.allocated),
                  'allocated': item.allocated, 'cleanup_reason': item.reason} for item in cleanup)
-    return sorted(rows, key=lambda row: (row.get('allocated') is None,
-                                         -(row.get('allocated') or 0), row['path'].casefold()))
+    unique = {ntpath.normcase(ntpath.normpath(row['path'])): row for row in rows}
+    for item in reviewed:
+        key = ntpath.normcase(ntpath.normpath(item['path']))
+        row = unique.setdefault(key, {'path': item['path'], 'name': ntpath.basename(item['path'])})
+        row.update(space=item['size'], allocated=item['allocated'],
+                   review_purpose=item.get('purpose') or item['role'],
+                   review_impact=item['impact'], review_route=item['removal_route'])
+    eligible = (row for row in unique.values()
+                if not any(ScanEvidence.within(row['path'], path) or ScanEvidence.within(path, row['path'])
+                           for path in protected_paths))
+    return sorted(eligible, key=lambda row: (row.get('allocated') is None,
+                                             -(row.get('allocated') or 0), row['path'].casefold()))
 
 
-def removal_option_page(rows, offset=0):
-    page = rows[offset:offset + REMOVAL_PAGE_SIZE]
+def application_removal_details(row):
+    """Use registration text and recognizable software categories, not product exceptions."""
+    purpose = ' '.join((row.get('description') or '').split())[:180].rstrip('.')
+    identity = f"{row['name']} {purpose}"
+    categories = (
+        (r'\b(?:media player|video player|audio player)\b',
+         'Plays media files and streams.', 'Files and streams opened with this player will need another player.'),
+        (r'\b(?:web browser|internet browser)\b',
+         'Opens websites and web apps.', 'Shortcuts that open this browser need another browser. Save any needed profile data first.'),
+        (r'\b(?:text editor|code editor|document editor)\b',
+         'Edits files and projects.', 'Shortcuts and tools that launch this editor may stop working.'),
+        (r'\b(?:ai models?|local ai|model runner)\b',
+         'Runs local AI models.', 'Tools and projects that send model requests to this application will need another provider.'),
+    )
+    for pattern, role, impact in categories:
+        if re.search(pattern, identity, re.I):
+            return f'{role} {impact}'
+    if not purpose:
+        files = ', '.join(f'`{name}`' for name in row.get('observed_files', ()))
+        purpose = (f'Contains program files such as {files}' if files
+                   else 'Windows identifies this as the application’s installation folder')
+    return f"{purpose}. Files opened with {row['name']} and tools that launch it may need an alternative."
+
+
+def removal_option_page(rows, offset=0, *, limit=REMOVAL_PAGE_SIZE):
+    page = rows[offset:] if limit is None else rows[offset:offset + limit]
     if not page:
         return []
     lines = [f'**Removal options by disk space ({offset + 1}–{offset + len(page)} of {len(rows)})**']
-    for row in page:
-        reason = row.get('cleanup_reason')
+    for index, row in enumerate(page, offset + 1):
+        reason = row.get('review_impact') or row.get('cleanup_reason')
         if reason is None:
-            purpose = ' '.join((row.get('description') or '').split())[:180].rstrip('.')
-            description = f'{purpose}. ' if purpose else ''
-            reason = (f"{description}You can uninstall {row['name']} if you no longer use it. "
-                      f"Apps, projects or scripts that rely on {row['name']} may stop working. "
-                      "Use Installed apps and keep any app data you still need.")
+            reason = (application_removal_details(row) +
+                      " You can uninstall it if you no longer use it. Use Installed apps and keep any app data you still need.")
             if row['name'].casefold() == 'ollama':
                 reason = ("Ollama runs local AI models for tools and projects. Uninstalling it stops their "
                           "local model requests until you restore Ollama or select another provider. Use Installed apps.")
         size = row.get('space')
         if not size or size == 'pending':
             size = 'size unavailable'
-        lines.append(f"**{row['name']}** · `{row['path']}` ({size}). {reason}")
+        purpose = row.get('review_purpose') or ''
+        route = row.get('review_route') or ''
+        details = ' '.join(part for part in (purpose, reason, route) if part)
+        if limit is None:
+            verdict = 'Review uninstall' if row.get('action') == 'review_for_uninstall' else 'Cleanup with conditions'
+            lines.append(f"**`{row['path']}` ({size})**\n**Verdict:** {verdict}\n**{row['name']}**. {details}")
+        else:
+            lines.append(f"{index}. **{row['name']}** · `{row['path']}` ({size}). {details}")
     return lines
 
 
@@ -144,21 +187,44 @@ class ToolRegistry:
         self._uninstall_actions={}
         self._children_cache={}
         self._cleanup_cache=None
+        self._cleanup_blocked_paths=()
         self._scoped_cleanup_cache={}
         self.scan_changes = None
         self.semantic = None
 
     def cleanup_suggestions(self, scope=None, limit=12):
-        if not self.evidence or not self.evidence.result.sizes_complete:return []
-        root = self.evidence.result.volume.drive + '\\'
+        if not self.evidence or not self.evidence.result.sizes_complete:
+            return []
+        from .sensitive_store import SensitiveStore
+
+        result = self.evidence.result
+        root = result.volume.drive + '\\'
+        scope_entry = self.evidence.inspect(scope) if scope else None
+        if scope_entry is not None and 'error' in scope_entry:
+            return []
+        registrations, _ = review_service_snapshot(self.evidence)
+        catalog, _ = catalog_snapshot(SensitiveStore())
+        blocked = {path for path, _ in registrations if self.evidence.within(path, root)}
+        blocked.update(row['path'] for row in catalog if self.evidence.within(row['path'], root))
+        if not windows_system_path(root, include_ancestors=True):
+            blocked.update(app['location'] for app in self.evidence._installed_applications(full=True)
+                           if app.get('location') and self.evidence.within(app['location'], root))
+        protected_paths = tuple(sorted(blocked))
+        if self._cleanup_blocked_paths != protected_paths:
+            self._cleanup_cache = None
+            self._scoped_cleanup_cache.clear()
+            self._cleanup_blocked_paths = protected_paths
         if scope is None or ntpath.normcase(ntpath.normpath(scope)) == ntpath.normcase(root):
-            if self._cleanup_cache is None:self._cleanup_cache=find_cleanup_suggestions(self.evidence.result, limit=None)
+            if self._cleanup_cache is None:
+                self._cleanup_cache = find_cleanup_suggestions(result, limit=None, blocked_paths=protected_paths)
             items = self._cleanup_cache
         else:
-            key = (ntpath.normcase(ntpath.normpath(scope)), limit)
+            key = scope_entry['frn']
             if key not in self._scoped_cleanup_cache:
-                if len(self._scoped_cleanup_cache) >= 32:self._scoped_cleanup_cache.clear()
-                self._scoped_cleanup_cache[key] = find_cleanup_suggestions(self.evidence.result,limit=limit,scope=scope)
+                if len(self._scoped_cleanup_cache) >= 32:
+                    self._scoped_cleanup_cache.clear()
+                self._scoped_cleanup_cache[key] = find_cleanup_suggestions(
+                    result, limit=None, scope=scope_entry['path'], scope_frn=key, blocked_paths=protected_paths)
             items = self._scoped_cleanup_cache[key]
         return [s for s in items if not self.scan_changes or not self.scan_changes.affected(s.path)][:limit]
 
@@ -806,21 +872,26 @@ class ToolRegistry:
 
         raise ValueError(f"Unsupported tool: {name}")
 
-    def deletion_contents_review(self, scope, *, offset=0, limit=24):
+    def deletion_contents_review(self, scope, *, offset=0, limit=24, include_ranked=False, store=None,
+                                 exclude_kept=False):
         from .deletion_review import review_contents
         from .sensitive_store import SensitiveStore
         return review_contents(self.evidence, scope, self._removal_assessment,
-                               store=SensitiveStore(), changes=self.scan_changes, offset=offset, limit=limit)
+                               store=store if store is not None else SensitiveStore(),
+                               changes=self.scan_changes, offset=offset, limit=limit,
+                               include_ranked=include_ranked, exclude_kept=exclude_kept)
 
     def _cleanup_candidates(self, scope, limit, *, full_apps=False):
         items = self.cleanup_suggestions(scope, limit)
-        apps = self._optional_applications(scope, None if full_apps else limit)
+        root = self.evidence.result.volume.drive + '\\'
+        apps = (self._optional_applications(scope, None if full_apps else limit, include_protected=full_apps)
+                if windows_system_path(root, include_ancestors=True) else [])
         return {'items': [{'path': item.path, 'space': format_bytes(item.allocated),
                            'reason': item.reason, 'conditions': item.title}
                           for item in items if self.evidence.within(item.path, scope)],
                 'read_only': True, 'optional_applications': apps,
                 'application_coverage': 'Apps without a verified install folder may be missing.',
-                'contents_review': self.deletion_contents_review(scope)}
+                'contents_review': self.deletion_contents_review(scope, include_ranked=full_apps)}
 
     def drive_assessment(self):
         """Snapshot existing read-only evidence; no scan, action or AI call."""
@@ -840,16 +911,26 @@ class ToolRegistry:
         children=item.get('largest_direct_children',[])[:8]
         if children:
             lines.append('\nLargest direct items by measured disk allocation:')
-            lines.extend(f"{i}. `{row['path']}` ({row.get('allocated_display','size unavailable')})" for i,row in enumerate(children,1))
+            for number, row in enumerate(children, 1):
+                path = row['path']
+                known = describe(path) if number <= 3 and windows_system_path(root, include_ancestors=True) else None
+                purpose = f" — {known['what']}" if known and not known.get('inside') else ''
+                lines.append(f"{number}. `{path}` ({row.get('allocated_display', 'size unavailable')}){purpose}")
         apps = cleanup['optional_applications']
-        options = removal_options(apps, self.cleanup_suggestions(root, limit=None))
         contents = cleanup['contents_review']
-        contents.update(removal_options=options, removal_offset=0)
+        options = removal_options(apps, self.cleanup_suggestions(root, limit=None), contents.pop('ranked_cleanup', []),
+                                  protected_paths=contents.pop('ranked_protected_paths', []))
+        contents.update(removal_options=options, removal_offset=0, separate_listing=True)
         lines.extend(removal_option_page(options))
-        lines.extend(application_review_lines([row for row in apps if row.get('action') != 'review_for_uninstall']))
-        from .deletion_review import review_text
-        lines.append(review_text(contents))
-        # The user sees the full list above. The model only explains the findings.
+        if not options:
+            lines.append('No removal options were identified in this scan.')
+        else:
+            lines.append('Sizes show measured disk use. Some options overlap, and the space you can free depends on what you remove.')
+        protected = [row for row in apps if row.get('action') == 'review_dependency']
+        contents['protected_apps'] = protected
+        if not windows_system_path(root, include_ancestors=True):
+            lines.append('Installed software, registered services and folders with program files are excluded from cleanup on this drive.')
+        # The model explains the verified findings without controlling pagination.
         cleanup = {**cleanup, 'optional_applications': apps[:8], 'registered_review_count': len(apps)}
         if overview.get('size_errors'):lines.append(f"{overview['size_errors']:,} file sizes are unavailable.")
         lines.append('Live used capacity cannot be explained solely by the sampled largest items. The retained hierarchy and Windows volume usage measure different things.')
@@ -948,7 +1029,7 @@ class ToolRegistry:
         return {'items':matches[:limit],'partial':partial,'match_type':match_type,
                 'candidates':candidates[:8],'candidates_partial':len(candidates)>8}
 
-    def _optional_applications(self,scope,limit, *, applications=None):
+    def _optional_applications(self,scope,limit, *, applications=None, include_protected=False):
         """Advice only: never add app folders to the existing deletion allowlist."""
         apps=[];seen=set()
         windows=os.environ.get('SystemRoot') or (os.environ.get('SystemDrive', 'C:') + r'\Windows')
@@ -961,18 +1042,25 @@ class ToolRegistry:
         deadline = float('inf') if limit is None else time.monotonic() + .04
         managed = [app['location'] for app in inventory if app.get('location_verified')
                    and any(app.get(flag) for flag in ('no_remove', 'system_component', 'child_or_update'))] if limit is None else []
+        install_roots = Counter(ntpath.normcase(ntpath.normpath(app['location'])) for app in inventory
+                                if app.get('location_verified') and app.get('location'))
+        personal = personal_folders() if inventory else ()
         for app in inventory:
             if time.monotonic() >= deadline:
                 break
             path=app['location'];key=ntpath.normcase(path)
-            if driver_related(path, app['name'], app.get('description'), app.get('display_icon')):
+            if personal_storage_path(path, personal):
+                continue
+            protected_name = (driver_related(path, app['name'], app.get('description'), vendor_hints=False)
+                              or shared_component(path, app['name']))
+            if protected_name and not include_protected:
                 continue
             if limit is None and app.get('location_verified') and self.evidence.within(scope, path) and not self.evidence.within(path, scope):
                 if not self.scan_changes or not self.scan_changes.affected(path):
                     apps.append({'name': app['name'], 'path': path, 'action': 'inside_installation'})
                 continue
-            if key in seen or not self.evidence.within(path,scope):continue
-            if not app.get('location_verified') or not app.get('uninstall_available') or any(app.get(flag) for flag in ('system_component','no_remove','child_or_update')):continue
+            if key in seen or install_roots[ntpath.normcase(ntpath.normpath(path))] > 1 or not self.evidence.within(path,scope):continue
+            if not app.get('location_verified') or not app.get('uninstall_available') or not app.get('uninstall_string') or any(app.get(flag) for flag in ('system_component','no_remove','child_or_update')):continue
             if any(self.evidence.within(path, root) or self.evidence.within(root, path) for root in managed):continue
             if windows and self.evidence.within(path,windows):continue
             if self._removal_assessment(path)['category'] in {'system_managed', 'container_review_children'}:continue
@@ -995,13 +1083,23 @@ class ToolRegistry:
                 apps.append({'name': app['name'], 'path': item['path'], 'services': services,
                              'action': 'review_dependency', 'space': item.get('allocated_display')})
                 continue
-            if contains_driver_files(self.evidence.result, item['frn']):
+            if protected_name or contains_driver_files(self.evidence.result, item['frn'], vendor_hints=False):
+                if include_protected:
+                    apps.append({'name': app['name'], 'path': item['path'], 'space': item.get('allocated_display'),
+                                 'action': 'review_dependency',
+                                 'protection_reason': 'Driver files or shared components may be needed by your hardware or apps.'})
                 continue
-            self._uninstall_actions[key]=CleanupSuggestion(path=item['path'],title=app['name'],
-                reason='Optional application uninstall. Review dependencies and preserve needed data first.',
-                allocated=item.get('allocated_bytes') or 0,contents_only=False,action='uninstall:'+app['uninstall_string'])
+            # Preserve the stricter action eligibility for vendor areas. The
+            # inventory can still explain the supported uninstall route.
+            if not driver_related(path, app['name'], app.get('description'), app.get('display_icon')) and not contains_driver_files(self.evidence.result, item['frn']):
+                self._uninstall_actions[key]=CleanupSuggestion(path=item['path'],title=app['name'],
+                    reason='Optional application uninstall. Review dependencies and preserve needed data first.',
+                    allocated=item.get('allocated_bytes') or 0,contents_only=False,action='uninstall:'+app['uninstall_string'])
+            records = self.evidence.result.records
+            observed_files = [records[frn].name for frn in self.evidence.result.children.get(item['frn'], ())
+                              if frn in records and records[frn].name.casefold().endswith('.exe')][:2]
             apps.append({'name':app['name'],'path':item['path'],'publisher':app.get('publisher',''),
-                         'description':app.get('description',''),
+                         'description':app.get('description',''), 'observed_files':observed_files,
                          'space':item.get('allocated_display'), 'allocated':item.get('allocated_bytes'),
                          'services_complete':services_complete, 'action':'review_for_uninstall','method':'Windows Installed apps or the application uninstaller',
                          'conditions':'Only if you no longer need the application. Check dependent work and preserve needed data first.',

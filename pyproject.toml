@@ -7,10 +7,7 @@ name = "sage-ntfs"
 version = "0.3.0"
 description = "A native Windows NTFS/MFT storage evidence prototype"
 requires-python = ">=3.11"
-dependencies = ["sqlite-vec==0.1.6", "tokenizers==0.22.1"]
-
-[project.optional-dependencies]
-qt = ["PySide6-Essentials>=6.12,<7"]
+dependencies = ["sqlite-vec==0.1.6", "tokenizers==0.22.1", "PySide6-Essentials>=6.12,<7"]
 
 [project.scripts]
 sage = "sage.__main__:main"

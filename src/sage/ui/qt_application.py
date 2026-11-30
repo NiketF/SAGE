@@ -6,30 +6,63 @@ from contextlib import closing
 from html import escape
 import ntpath
 from pathlib import Path
+from queue import SimpleQueue
 import sqlite3
 import threading
 from types import SimpleNamespace
 
 from shiboken6 import delete, isValid
 
-from PySide6.QtCore import QAbstractItemModel, QModelIndex, QPoint, QRectF, Qt, QTimer
+from PySide6.QtCore import QAbstractItemModel, QModelIndex, QPoint, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QGuiApplication, QKeySequence, QPainter, QPalette, QPen, QShortcut, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSplitter, QStackedWidget,
-    QStyle, QTextBrowser, QTextEdit, QTreeView, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QSizePolicy, QStyle, QTextBrowser, QTextEdit, QTreeView, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .. import __version__
 from ..config import APP_NAME, APP_SUBTITLE, MIN_WINDOW_SIZE, TREE_BATCH_SIZE, WINDOW_SIZE
+from ..platform.windows.delete_access import windows_system_path
 from ..platform.windows.drives import list_ntfs_volumes
 from ..services.evidence import format_bytes
+from ..services.cleanup import direct_cache_allowed
+from ..services.local_ai import settings_links
 from ..services.suggestions import apply_suggestion
 from ..services.local_database import DriveIndex
 from ..services.scan_changes import ScanChanges
 from .application import SORT_MODES, SageController
 from .markdown import markdown_spans
-from .tree_panel import TreeData
+from .tree_data import TreeData
+
+
+class WorkerEvents(SimpleQueue):
+    """Wake the Qt event loop once for a burst of worker results."""
+
+    def __init__(self, wake):
+        super().__init__()
+        self._lock = threading.Lock()
+        self._wake = wake
+        self._scheduled = False
+
+    def put(self, event):
+        with self._lock:
+            if self._wake is None:
+                return
+            super().put(event)
+            if not self._scheduled:
+                self._scheduled = True
+                self._wake()
+
+    def resume(self):
+        with self._lock:
+            self._scheduled = not self.empty()
+            if self._scheduled and self._wake is not None:
+                self._wake()
+
+    def stop(self):
+        with self._lock:
+            self._wake = None
 
 
 class Field:
@@ -190,12 +223,12 @@ class FileModel(QAbstractItemModel, TreeData):
             return 0
         if not parent.isValid():
             return 1
-        return self._visible.get(parent.internalId(), 0)
+        return self._visible.get(parent.internalPointer().frn, 0)
 
     def canFetchMore(self, parent):
         if self.result is None or not parent.isValid() or parent.column() != 0:
             return False
-        frn = parent.internalId()
+        frn = parent.internalPointer().frn
         count = len(self.result.children.get(frn, ()))
         if count and (self.name_filter):
             count = len(self._rows(frn))
@@ -203,10 +236,10 @@ class FileModel(QAbstractItemModel, TreeData):
 
     def fetchMore(self, parent):
         if self.canFetchMore(parent):
-            self._load_to(parent, self._visible.get(parent.internalId(), 0) + TREE_BATCH_SIZE)
+            self._load_to(parent, self._visible.get(parent.internalPointer().frn, 0) + TREE_BATCH_SIZE)
 
     def _load_to(self, parent, desired):
-        frn = parent.internalId()
+        frn = parent.internalPointer().frn
         first = self._visible.get(frn, 0)
         last = min(desired, len(self._rows(frn)))
         if last > first:
@@ -217,24 +250,24 @@ class FileModel(QAbstractItemModel, TreeData):
     def hasChildren(self, parent=QModelIndex()):
         if self.result is None or parent.column() > 0:
             return False
-        return not parent.isValid() or bool(self.result.children.get(parent.internalId()))
+        return not parent.isValid() or bool(self.result.children.get(parent.internalPointer().frn))
 
     def index(self, row, column, parent=QModelIndex()):
         if not self.hasIndex(row, column, parent):
             return QModelIndex()
-        frn = self._rows(parent.internalId())[row] if parent.isValid() else self.result.root_frn
-        return self.createIndex(row, column, frn)
+        frn = self._rows(parent.internalPointer().frn)[row] if parent.isValid() else self.result.root_frn
+        return self.createIndex(row, column, self.result.records[frn])
 
     def parent(self, index):
-        if not index.isValid() or self.result is None or index.internalId() == self.result.root_frn:
+        if not index.isValid() or self.result is None or index.internalPointer().frn == self.result.root_frn:
             return QModelIndex()
-        return self.for_frn(self.result.records[index.internalId()].parent_frn)
+        return self.for_frn(self.result.records[index.internalPointer().frn].parent_frn)
 
     def for_frn(self, frn, *, load=False):
         if self.result is None or frn not in self.result.records:
             return QModelIndex()
         if frn == self.result.root_frn:
-            return self.createIndex(0, 0, frn)
+            return self.createIndex(0, 0, self.result.records[frn])
         parent = self.result.records[frn].parent_frn
         self._rows(parent)
         row = self._positions[parent].get(frn)
@@ -244,7 +277,7 @@ class FileModel(QAbstractItemModel, TreeData):
             parent_index = self.for_frn(parent, load=True)
             if parent_index.isValid():
                 self._load_to(parent_index, max(row + 1, TREE_BATCH_SIZE))
-        return self.createIndex(row, 0, frn) if row < self._visible.get(parent, 0) else QModelIndex()
+        return self.createIndex(row, 0, self.result.records[frn]) if row < self._visible.get(parent, 0) else QModelIndex()
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
         if orientation == Qt.Orientation.Horizontal:
@@ -264,7 +297,7 @@ class FileModel(QAbstractItemModel, TreeData):
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid() or self.result is None:
             return None
-        record = self.result.records[index.internalId()]
+        record = self.result.records[index.internalPointer().frn]
         root = record.frn == self.result.root_frn
         if role == Qt.ItemDataRole.DisplayRole:
             if index.column() == 0:
@@ -296,8 +329,8 @@ class FileTree(QTreeView):
         self.setSelectionMode(QTreeView.SelectionMode.ExtendedSelection)
         self.setColumnWidth(0, 245)
         self._expanded = set()
-        self.expanded.connect(lambda index: self._expanded.add(index.internalId()))
-        self.collapsed.connect(lambda index: self._expanded.discard(index.internalId()))
+        self.expanded.connect(lambda index: self._expanded.add(index.internalPointer().frn))
+        self.collapsed.connect(lambda index: self._expanded.discard(index.internalPointer().frn))
 
     @property
     def result(self):
@@ -308,7 +341,7 @@ class FileTree(QTreeView):
         return self.files.changes
 
     def selected_frns(self):
-        return [index.internalId() for index in self.selectionModel().selectedRows()]
+        return [index.internalPointer().frn for index in self.selectionModel().selectedRows()]
 
     def clear(self):
         self._expanded.clear()
@@ -431,12 +464,7 @@ class RetainedTree(QTreeWidget):
 
 
 class Composer(QTextEdit):
-    """Question box. Path suggestions appear only while Left Ctrl is held."""
-
-    # Qt on Windows reports both Ctrl keys as virtual key 0x11. The side is this bit
-    # on nativeModifiers (WindowsNativeModifiers::ControlLeft). 0xA2 is the rare raw code.
-    _CONTROL_LEFT = 0x00000002
-    _VK_LCONTROL = 0xA2
+    """Question box with Shift-triggered path suggestions."""
 
     def __init__(self, parent, submit, suggest=None):
         super().__init__(parent)
@@ -445,11 +473,13 @@ class Composer(QTextEdit):
         self._fragment = None
         self._armed = False
         self._applying = False
-        self._ctrl_completion = False
+        self._shift_completion = False
         self.setAcceptRichText(False)
-        self.setPlaceholderText("Hold Left Ctrl while typing a file or folder name")
+        self.setObjectName("chatComposer")
+        self.setPlaceholderText("Hold Shift to mention a file or folder…")
+        self.setToolTip("Type part of a name, then hold Shift for file and folder suggestions.")
         self.setAccessibleName("Ask SAGE")
-        self.setFixedHeight(72)
+        self.setFixedHeight(48)
         self._popup = QListWidget(parent)
         self._popup.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._popup.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -465,7 +495,7 @@ class Composer(QTextEdit):
     def _schedule_suggestions(self):
         if self._applying:
             return
-        if not self._ctrl_completion:
+        if not self._shift_completion:
             self._timer.stop()
             self._popup.hide()
             self._armed = False
@@ -473,7 +503,7 @@ class Composer(QTextEdit):
         self._timer.start()
 
     def _refresh_suggestions(self):
-        if self._applying or self._suggest is None or not self._ctrl_completion:
+        if self._applying or self._suggest is None or not self._shift_completion:
             self._popup.hide()
             self._armed = False
             return
@@ -498,7 +528,7 @@ class Composer(QTextEdit):
         self._popup.show()
 
     def _place_suggestions(self):
-        parent = self.parentWidget()
+        parent = self._popup.parentWidget()
         if parent is None:
             return
         height = min(240, max(28, self._popup.count() * 24 + 8))
@@ -511,7 +541,7 @@ class Composer(QTextEdit):
         if not path or self._fragment is None:
             return
         updated, position = apply_suggestion(self.toPlainText(), self._fragment, path)
-        self._ctrl_completion = False
+        self._shift_completion = False
         self._applying = True
         self.setPlainText(updated)
         cursor = self.textCursor()
@@ -549,49 +579,12 @@ class Composer(QTextEdit):
         super().focusOutEvent(event)
         QTimer.singleShot(180, self._hide_if_inactive)
 
-    @classmethod
-    def _left_control_held(cls, event):
-        """True only for the left Ctrl key. Right Ctrl keeps copy, paste, and undo."""
-        return bool(event.nativeModifiers() & cls._CONTROL_LEFT) or event.nativeVirtualKey() == cls._VK_LCONTROL
-
-    def _completion_text(self, event):
-        """The character Left Ctrl would otherwise swallow, so the name can be typed."""
-        if event.modifiers() & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier):
-            return None
-        text = event.text()
-        if len(text) == 1 and text.isprintable() and ord(text) >= 32:
-            return text
-        key = event.key()
-        shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-        virtual = event.nativeVirtualKey()
-        if 0x41 <= virtual <= 0x5A:
-            return chr(ord("A" if shift else "a") + virtual - 0x41)
-        if 0x30 <= virtual <= 0x39 and not shift:
-            return chr(virtual)
-        # OEM virtual keys stay stable when Ctrl would otherwise hide the character.
-        symbol = {
-            0x20: " ", 0xBA: ";", 0xBD: "-", 0xBE: ".", 0xBF: "/", 0xDC: "\\", 0xE2: "\\",
-        }.get(virtual)
-        if symbol is not None and not shift:
-            return symbol
-        if Qt.Key.Key_A <= key <= Qt.Key.Key_Z:
-            return chr(ord("A" if shift else "a") + key - Qt.Key.Key_A)
-        if Qt.Key.Key_0 <= key <= Qt.Key.Key_9 and not shift:
-            return chr(ord("0") + key - Qt.Key.Key_0)
-        punctuation = {
-            Qt.Key.Key_Space: " ", Qt.Key.Key_Backslash: "\\", Qt.Key.Key_Slash: "/",
-            Qt.Key.Key_Period: ".", Qt.Key.Key_Minus: "-", Qt.Key.Key_Underscore: "_",
-            Qt.Key.Key_Colon: ":", Qt.Key.Key_Semicolon: ";",
-        }
-        return punctuation.get(key)
-
     def keyPressEvent(self, event):
-        left_ctrl = self._left_control_held(event)
         enter = event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
         shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         if self._popup.isVisible() and self._popup.count():
             if event.key() == Qt.Key.Key_Escape:
-                self._ctrl_completion = False
+                self._shift_completion = False
                 self._popup.hide()
                 self._armed = False
                 return
@@ -602,23 +595,17 @@ class Composer(QTextEdit):
                 self._accept_current()
                 return
         if enter and not shift:
-            self._ctrl_completion = False
+            self._shift_completion = False
             self._popup.hide()
             self._armed = False
             self.submit()
             return
-        if left_ctrl:
-            plain = self._completion_text(event)
-            if plain is not None:
-                self._ctrl_completion = True
-                self.textCursor().insertText(plain)
-                return
-            if event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
-                self._ctrl_completion = True
-                super().keyPressEvent(event)
-                return
-        elif (event.text() and event.text().isprintable()) or event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
-            self._ctrl_completion = False
+        if event.key() == Qt.Key.Key_Shift:
+            self._shift_completion = True
+            self._refresh_suggestions()
+        elif event.text() or event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+            other_modifiers = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier
+            self._shift_completion = shift and not bool(event.modifiers() & other_modifiers)
         super().keyPressEvent(event)
 
 
@@ -652,6 +639,8 @@ class DriveChart(QWidget):
 
 
 class Chat(QWidget):
+    _START_AI_HINT = "Load the local language model. Drive assessment also works offline."
+
     def __init__(self, window):
         super().__init__(window)
         self.window = window
@@ -663,67 +652,88 @@ class Chat(QWidget):
         self._chat_actions = {}
         self._next_action = 0
         self._ai_ready = False
-        self._facts = iter(())
+        self._local_ai_state = "Loading"
         self._batch = QTimer(self, interval=32)
         self._batch.timeout.connect(self._flush)
-        self._waiting = QTimer(self, interval=4500)
-        self._waiting.timeout.connect(self._advance_fact)
 
         panel = QVBoxLayout(self)
-        heading = QHBoxLayout()
-        title = plain_label("Ask SAGE AI Assistant")
+        panel.setContentsMargins(6, 0, 0, 0)
+        surface = QFrame(self)
+        surface.setObjectName("chatSurface")
+        panel.addWidget(surface, 1)
+        conversation = QVBoxLayout(surface)
+        conversation.setContentsMargins(1, 1, 1, 1)
+        conversation.setSpacing(0)
+        header = QWidget(surface)
+        header.setObjectName("chatHeader")
+        conversation.addWidget(header)
+        heading = QHBoxLayout(header)
+        heading.setContentsMargins(14, 10, 14, 10)
+        title = plain_label("SAGE Assistant")
         title.setFont(QFont("Segoe UI", 13, QFont.Weight.DemiBold))
         heading.addWidget(title, 1)
         self.model_status = Field(plain_label("Local AI: Loading"), self._model_status_changed)
         heading.addWidget(self.model_status.widget)
-        panel.addLayout(heading)
+        self.start_ai = Button("Start AI")
+        self.start_ai.setToolTip(self._START_AI_HINT)
+        self.start_ai.clicked.connect(window._warm_ai)
+        heading.addWidget(self.start_ai)
+        self.start_ai.hide()
+        self.assess = Button("Assess drive offline")
+        self.assess.setToolTip("Review the scanned drive using local scan evidence. Ollama does not need to be online.")
+        self.assess.clicked.connect(lambda: self.submit(
+            "Assess the scanned drive: space distribution, supported cleanup options, impact and conclusion.", "assess",
+        ))
+        heading.addWidget(self.assess)
+        self.latest = Button("↓")
+        self.latest.setAccessibleName("Jump to latest")
+        self.latest.setToolTip("Jump to latest")
+        self.latest.clicked.connect(self.jump_latest)
+        heading.addWidget(self.latest)
         self.transcript = QTextBrowser()
+        self.transcript.setObjectName("chatTranscript")
+        self.transcript.document().setDocumentMargin(14)
         self.transcript.setOpenLinks(False)
         self.transcript.setOpenExternalLinks(False)
         self.transcript.anchorClicked.connect(self._activate_chat_action)
         self.transcript.setAccessibleName("SAGE conversation")
         self.transcript.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.transcript.customContextMenuRequested.connect(self._transcript_menu)
-        panel.addWidget(self.transcript, 1)
+        conversation.addWidget(self.transcript, 1)
+        footer = QWidget(surface)
+        footer.setObjectName("chatFooter")
+        conversation.addWidget(footer)
+        composer = QVBoxLayout(footer)
+        composer.setContentsMargins(12, 8, 12, 9)
+        composer.setSpacing(6)
         self.target = plain_label()
         self.target.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.target.setWordWrap(True)
-        panel.addWidget(self.target)
+        composer.addWidget(self.target)
         self.target.hide()
         self.actions_host = QWidget()
         self.actions = QHBoxLayout(self.actions_host)
         self.actions.setContentsMargins(0, 0, 0, 0)
-        panel.addWidget(self.actions_host)
+        composer.addWidget(self.actions_host)
         self.actions_host.hide()
-        self.selected = self._context_row(panel, self.clear_selected_item)
-        self.quote = self._context_row(panel, self.clear_quote)
+        self.selected = self._context_row(composer, self.clear_selected_item)
+        self.quote = self._context_row(composer, self.clear_quote)
+        input_row = QHBoxLayout()
+        composer.addLayout(input_row)
         self.question = Composer(self, self.submit, self.window._path_suggestions)
-        panel.addWidget(self.question)
-        controls = QHBoxLayout()
-        panel.addLayout(controls)
-        self.assess = Button("Assess drive")
-        self.assess.clicked.connect(lambda: self.submit(
-            "Assess the scanned drive: space distribution, supported cleanup options, impact and conclusion.", "assess",
-        ))
-        controls.addWidget(self.assess)
-        controls.addStretch()
-        self.latest = Button("Jump to latest")
-        self.latest.clicked.connect(self.jump_latest)
-        controls.addWidget(self.latest)
+        input_row.addWidget(self.question, 1)
+        self.send = Button("Send")
+        self.send.setProperty("primary", True)
+        self.send.setMinimumHeight(36)
+        self.send.clicked.connect(lambda: self.submit())
+        input_row.addWidget(self.send, alignment=Qt.AlignmentFlag.AlignVCenter)
         self.stop_button = Button("Stop")
         self.stop_button.clicked.connect(window._cancel_answer)
         self.stop_button.setEnabled(False)
-        controls.addWidget(self.stop_button)
-        self.send = Button("Send")
-        self.send.setProperty("primary", True)
-        self.send.clicked.connect(lambda: self.submit())
-        controls.addWidget(self.send)
-        self.status = plain_label("Loading local AI…")
-        self.status.setWordWrap(True)
-        self.semantic_text = Field(plain_label("Similarity search uses filenames, hierarchy and approved text only."))
-        self.semantic_text.widget.setWordWrap(True)
-        panel.addWidget(self.status)
-        panel.addWidget(self.semantic_text.widget)
+        input_row.addWidget(self.stop_button, alignment=Qt.AlignmentFlag.AlignVCenter)
+        self.stop_button.hide()
+        self.semantic_text = Field(plain_label(), self.model_status.widget.setToolTip)
+        self.semantic_text.widget.hide()
 
     def _context_row(self, layout, clear):
         host = QWidget()
@@ -824,54 +834,60 @@ class Chat(QWidget):
         if self._reply_start is not None:
             self._notices.append((speaker, text))
         else:
-            self._insert(f"\n\n{speaker}\n")
+            gap = "" if self.transcript.document().isEmpty() else "\n\n"
+            self._insert(f"{gap}**{speaker}**\n", formatted=True)
             self._insert(text, formatted=speaker == "SAGE")
 
     def _model_status_changed(self, value):
-        self._ai_ready = value == "Local AI: Online"
+        self._local_ai_state = value.rsplit(": ", 1)[-1]
+        self._ai_ready = self._local_ai_state == "Online"
+        label = {"Online": "Ready", "Loading": "Starting…", "Unloaded": "Standing by", "Offline": "Offline"}
+        self.model_status.widget.setText(f"Local AI: {label.get(self._local_ai_state, self._local_ai_state)}")
+        self.start_ai.setText("Retry AI" if self._local_ai_state == "Offline" else "Start AI")
+        self.start_ai.setVisible(self._local_ai_state in {"Unloaded", "Offline"})
+        if self._local_ai_state in {"Loading", "Online"}:
+            self.start_ai.setToolTip(self._START_AI_HINT)
         if self._reply_start is None:
             self.set_status("Ready for your question." if self._ai_ready else
-                            "The model will load when you ask." if value.endswith("Unloaded") else
-                            "Local AI is unavailable." if value.endswith("Offline") else "Loading local AI.")
+                            "Select Start AI to load the model." if self._local_ai_state == "Unloaded" else
+                            "Local AI is unavailable." if self._local_ai_state == "Offline" else "Loading local AI.")
 
     def set_status(self, phase):
+        if phase.startswith("Local AI unavailable:"):
+            self.start_ai.setToolTip(phase)
+            if self._local_ai_state in {"Unloaded", "Offline"}:
+                self.start_ai.setText("Retry AI")
         if not self._ai_ready and phase in {"Ready", "Ready for your question."}:
-            state = self.model_status.get()
-            phase = ("Loading local AI." if state.endswith("Loading") else
-                     "The model will load when you ask." if state.endswith("Unloaded") else
+            state = self._local_ai_state
+            phase = ("Loading local AI." if state == "Loading" else
+                     "Select Start AI to load the model." if state == "Unloaded" else
                      "Local AI is unavailable.")
         self._phase = phase
-        self.status.setText(phase)
         if self._reply_start is not None and not self._reply_has_text:
             self._insert(f"*{phase}*", replace=True, formatted=True)
 
-    def _advance_fact(self):
-        fact = next(self._facts, None)
-        if fact is None:
-            self._waiting.stop()
-        else:
-            self.status.setText(f"{self._phase} · {fact}")
-
     def clear_wait_facts(self):
-        self._waiting.stop()
+        """The Qt transcript shows backend progress without rotating scan facts."""
 
     def begin_reply(self, facts_provider=None):
         self.set_reply_context(None, [])
         self._notices = []
         self._reply_has_text = False
-        self._reply_start = self._insert("\n\nSAGE\n")
+        self._reply_start = self._insert("\n\n**SAGE**\n", formatted=True)
         self._buffer.clear()
         self.set_status("Preparing your request…")
-        self._facts = iter(facts_provider() if facts_provider else ())
-        self._waiting.start()
         self.send.setEnabled(False)
         self.assess.setEnabled(False)
         self.stop_button.setEnabled(True)
+        self.stop_button.show()
 
     def append_reply(self, text):
         if self._reply_start is not None:
             self._buffer.append(text)
-            if not self._batch.isActive():
+            if not self._reply_has_text:
+                if text.strip():
+                    self._flush()
+            elif not self._batch.isActive():
                 self._batch.start()
 
     def _flush(self):
@@ -899,6 +915,7 @@ class Chat(QWidget):
         self.send.setEnabled(True)
         self.assess.setEnabled(True)
         self.stop_button.setEnabled(False)
+        self.stop_button.hide()
         self.set_status("Ready for your question.")
 
     def _button(self, layout, label, callback):
@@ -917,7 +934,7 @@ class Chat(QWidget):
         current = self.window._conversation
         for action in actions[:8]:
             question = action["question"]
-            label = action["label"] if question == "show more" else f"Choose {question}"
+            label = action["label"] if question.startswith("show ") else f"Choose {question}"
             self._button(self.actions, label, lambda q=question: self.submit(q, "next" if q == "show more" else "auto")
                          if current is self.window._conversation else None)
         self.actions_host.setVisible(bool(self.actions.count()))
@@ -956,19 +973,33 @@ class Chat(QWidget):
             self.set_status("This action is out of date. Refresh the drive analysis.")
 
     def add_cleanup_actions(self, suggestions, on_delete, *, show_details=True):
+        def open_review(target):
+            try:
+                self.window._open_settings(target)
+            except OSError:
+                self.set_status("The review location could not be opened. Refresh the drive analysis.")
+
         for number, suggestion in enumerate(suggestions, 1):
             if show_details:
                 self.write("SAGE", f"{number}. {format_bytes(suggestion.allocated)}  {suggestion.path}\n"
                            f"{suggestion.title}. {suggestion.reason}")
             if suggestion.action.startswith("uninstall:"):
-                label = "Uninstall app"
-            elif suggestion.action == "empty_recycle_bin":
-                label = "Empty Recycle Bin"
+                link = settings_links("Installed apps")[0]
+                label = link["label"]
+                callback = lambda target=link["target"]: open_review(target)
+            elif direct_cache_allowed(suggestion):
+                label = "Permanently clear cache…"
+                callback = lambda item=suggestion: on_delete(item)
+            elif windows_system_path(suggestion.path):
+                link = settings_links("Storage settings")[0]
+                label = link["label"]
+                callback = lambda target=link["target"]: open_review(target)
             else:
-                label = "Delete contents permanently" if suggestion.contents_only else "Delete permanently"
+                label = "Show in Explorer"
+                callback = lambda path=suggestion.path: self.window._reveal_path(path)
             if not show_details and len(suggestions) > 1:
                 label = f"{number}. {label}"
-            self._insert_action(label, lambda item=suggestion: on_delete(item), path=suggestion.path)
+            self._insert_action(label, callback, path=suggestion.path)
 
     def clear_scan_actions(self):
         self._invalidate_chat_actions()
@@ -1001,14 +1032,29 @@ class Chat(QWidget):
 
     def add_open_buttons(self, links, on_open):
         for link in links:
-            self._insert_action(link["label"], lambda target=link["target"]: on_open(target))
+            path = link.get("reveal_path")
+            if path:
+                self._insert_action(link["label"], lambda location=path: self.window._reveal_path(location), path=path)
+            else:
+                self._insert_action(link["label"], lambda target=link["target"]: on_open(target))
 
 
 class QtApplication(QWidget, SageController):
+    _worker_ready = Signal()
+
+    def _new_event_queue(self):
+        self._worker_ready.connect(self._consume_worker_events, Qt.ConnectionType.QueuedConnection)
+        return WorkerEvents(self._worker_ready.emit)
+
+    def _consume_worker_events(self):
+        if self.winfo_exists():
+            self._drain_events()
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} {__version__} · {APP_SUBTITLE}")
         width, height = map(int, WINDOW_SIZE.split("x"))
+        height += 120
         minimum_width, minimum_height = MIN_WINDOW_SIZE
         screen = QApplication.primaryScreen()
         if screen is not None:
@@ -1061,6 +1107,7 @@ class QtApplication(QWidget, SageController):
         self.activateWindow()
 
     def _destroy_view(self):
+        self._events.stop()
         self._closed = True
         self.assistant_panel.clear_wait_facts()
         self.assistant_panel._batch.stop()
@@ -1213,9 +1260,15 @@ class QtApplication(QWidget, SageController):
 
         self.assistant_panel = Chat(self)
         split.addWidget(self.assistant_panel)
-        split.setSizes([560, 880])
-        split.setStretchFactor(0, 2)
-        split.setStretchFactor(1, 3)
+        for pane in (left, self.assistant_panel):
+            policy = pane.sizePolicy()
+            policy.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
+            pane.setSizePolicy(policy)
+            pane.setMinimumWidth(MIN_WINDOW_SIZE[0] // 3)
+        split.setSizes([720, 720])
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 1)
+        QTimer.singleShot(0, split, lambda: split.setSizes([split.width() // 2] * 2))
         self.status_var = Field(plain_label("Discovering drives…"))
         layout.addWidget(self.status_var.widget)
         self._theme("System")
@@ -1342,6 +1395,12 @@ class QtApplication(QWidget, SageController):
         QGuiApplication.styleHints().setColorScheme(scheme)
         self.setStyleSheet(
             'QTreeView, QTextBrowser, QTextEdit, QLineEdit { border: 1px solid palette(mid); border-radius: 5px; }'
+            'QFrame#chatSurface { background: palette(base); border: 1px solid palette(mid); border-radius: 9px; }'
+            'QWidget#chatHeader { border-bottom: 1px solid palette(mid); }'
+            'QTextBrowser#chatTranscript { border: 0; background: palette(base); }'
+            'QWidget#chatFooter { background: palette(window); border-top: 1px solid palette(mid); }'
+            'QTextEdit#chatComposer { padding: 4px 6px; border-radius: 6px; }'
+            'QTextEdit#chatComposer:focus { border-color: palette(highlight); }'
             'QPushButton[primary="true"]:enabled { background: palette(highlight); color: palette(highlighted-text);'
             '  border: 1px solid palette(highlight); border-radius: 5px; }'
             'QPushButton { padding: 5px 10px; }'
@@ -1363,7 +1422,7 @@ class QtApplication(QWidget, SageController):
 
     def _open_on_double_click(self, index):
         result = self.tree_panel.result
-        if result and not result.records[index.internalId()].is_directory:
+        if result and not result.records[index.internalPointer().frn].is_directory:
             self.tree_panel.clearSelection()
             self.tree_panel.setCurrentIndex(index.siblingAtColumn(0))
             self._open_selection()
