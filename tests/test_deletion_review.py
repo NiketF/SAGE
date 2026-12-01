@@ -584,8 +584,71 @@ class DeletionReviewTests(unittest.TestCase):
             second = assistant.ask('show more cleanup candidates')
             self.assertIn('11–13 of 13', second)
             self.assertNotIn(r'C:\Users\Ada\.ollama\models', second)
-            self.assertFalse(assistant.reply_actions)
+            self.assertEqual(assistant.reply_actions, [
+                {'label': 'Explain findings with AI', 'question': 'show AI assessment explanation'},
+            ])
             self.assertEqual(assistant.last_timings['model_calls'], 0)
+
+    def test_assessment_explanation_uses_only_ranked_options_from_saved_findings(self):
+        target = r'C:\Windows\SoftwareDistribution\Download'
+        evidence = []
+
+        def respond(payload):
+            data = json.loads(payload['messages'][-1]['content'].split('Drive evidence: ', 1)[1])
+            evidence.append(data)
+            return {'message': {'content': json.dumps({
+                'intent': 'assessment', 'subject': 'C:\\', 'scope': None,
+                'purpose': 'These findings cover the retained scan.',
+                'answer': ('Windows Update stores downloaded packages here and can fetch them again if needed.'
+                           if len(evidence) == 1 else 'Deleting the entire folder is safe.'),
+            })}}
+
+        assistant = DriveAssistant(scan({'Windows/SoftwareDistribution/Download/update.bin': 1000}, drive='C:'),
+                                   OllamaClient(transport=respond))
+        with patch.dict('os.environ', {'SystemRoot': r'C:\Windows'}), \
+             patch.object(assistant.evidence, '_installed_applications', return_value=[]), \
+             patch('sage.platform.windows.drives.get_disk_space', return_value=(100000, 20000, 80000)), \
+             patch('sage.services.tool_registry.registered_service_images', return_value=([], True)), \
+             patch('sage.services.deletion_review.registered_service_images', return_value=([], True)):
+            offline = assistant.ask('Assess the scanned drive', workflow='assess')
+            self.assertIn(target, offline)
+            self.assertFalse(evidence)
+            with patch.object(assistant.tools, 'drive_assessment', side_effect=AssertionError('repeated assessment')):
+                answer = assistant.ask('show AI assessment explanation')
+                streamed = []
+                rejected = assistant.ask('show AI assessment explanation', on_token=streamed.append)
+        self.assertIn('fetch them again', answer)
+        self.assertNotIn('Verified findings for', answer)
+        self.assertEqual(assistant.last_timings['model_calls'], 1)
+        self.assertNotIn('Deleting the entire folder', rejected + ''.join(streamed))
+        rows = evidence[0]['drive_assessment']['cleanup_candidates']
+        self.assertEqual([row['path'] for row in rows], [target])
+        self.assertTrue(rows[0]['impact'])
+
+    def test_protected_target_keeps_verdict_when_model_explains_its_function(self):
+        path = r'C:\Windows\System32\config\SYSTEM'
+        self.store.record(path, reason='Required Windows system settings', source='policy')
+
+        def respond(payload):
+            if payload['format']['required'] == ['goal']:
+                data = {'goal': 'remove_item'}
+            else:
+                evidence = json.loads(payload['messages'][-1]['content'])['scan_evidence']
+                self.assertEqual(evidence['target']['verdict'], 'Keep')
+                data = {'purpose': 'Windows reads the SYSTEM registry hive to load its service and driver settings.',
+                        'impact': 'Losing those settings can stop Windows from starting.'}
+            return {'message': {'content': json.dumps(data)}}
+
+        assistant = DriveAssistant(scan({'Windows/System32/config/SYSTEM': 100}, drive='C:'),
+                                   OllamaClient(transport=respond))
+        with patch.dict('os.environ', {'SystemRoot': r'C:\Windows'}), \
+             patch.object(assistant, '_sensitive_store', return_value=self.store), \
+             patch.object(assistant.evidence, '_installed_applications', return_value=[]), \
+             patch('sage.services.deletion_review.registered_service_images', return_value=([], True)):
+            reply = assistant.ask(f'Can I remove "{path}"?')
+        self.assertIn('Keep this in place', reply)
+        self.assertIn('service and driver settings', reply)
+        self.assertFalse(assistant.last_suggestions)
 
     def test_scoped_remaining_entries_display_in_one_reply_and_exclude_protected(self):
         scope = r'C:\Program Files'

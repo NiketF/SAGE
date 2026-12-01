@@ -755,8 +755,10 @@ def brief_review(report, *, contents=False, explanation='', option_page=()):
     if target['contents_only']:
         heading = 'No. Keep the folder itself. You can review its contents for cleanup.'
     lines = [f"**{heading}** `{target['path']}`"]
-    if explanation and not target.get('software_review'):
+    if explanation:
         lines.append(explanation)
+        if target['verdict'] != 'Needs review' or target['software_review']:
+            lines.append(target['impact'])
     else:
         lines.extend([target['purpose'] or target['role'], target['impact']])
     if target['removal_route']:
@@ -831,8 +833,12 @@ def recommendation_explanation(row):
     names = row.get('contents_examples', ())
     if names and row['role'].startswith(('Folder containing', 'This folder is in an application install area')):
         entries = ', '.join(f'`{name}`' for name in names)
-        return ('The scan could not confirm this folder’s purpose.',
-                f'Deleting the folder removes entries including {entries}. Their owner and dependencies are unverified.')
+        purpose = (row['role'] if row['role'].startswith('This folder is in an application install area')
+                   else 'The scan could not confirm this folder’s purpose.')
+        impact = f'Deleting the folder removes entries including {entries}. Their owner and dependencies are unverified.'
+        if 'No supported uninstall route was verified' in row['impact']:
+            impact += ' No supported uninstall route was verified for this folder.'
+        return purpose, impact
     return row['role'], row['impact']
 
 
