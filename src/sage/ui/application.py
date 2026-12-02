@@ -5,6 +5,7 @@ from __future__ import annotations
 import queue
 import os
 import subprocess
+import re
 import json
 import sys
 from pathlib import Path
@@ -17,11 +18,12 @@ from ..models import ScanResult, VolumeInfo
 from ..platform.windows.drives import get_disk_space, list_ntfs_volumes
 from ..platform.windows.file_operations import delete_permanently, empty_recycle_bin, shell_file_operation, show_properties
 from ..services.scan_changes import observe_paths, ScanChanges
-from ..services.cleanup import CleanupSuggestion, cleanup_report
+from ..services.cleanup import CleanupSuggestion, cleanup_report, direct_cache_allowed
 from ..services.evidence import EvidenceAssistant, format_bytes
 from ..services.local_ai import OllamaClient
 from ..services.conversation import DriveAssistant as ConversationAssistant
 from ..services.scanner import analyze_sizes, scan_ntfs
+from ..services.scan_facts import build_scan_facts
 from ..services.scan_timing import write_ai_timings, write_scan_timings
 from ..services.suggestions import suggest, warm
 
@@ -74,6 +76,7 @@ class SageController:
         self._scan_started_at = 0.0
         self._size_started_at = 0.0
         self._mft_elapsed = 0.0
+        self._scan_fact_snapshot = None
         self._drive_capacity = {}
         self._drive_refresh_job = None
         self._drive_refresh_active = False
@@ -81,6 +84,10 @@ class SageController:
 
         self._ai_status_job = None
         self._ai_warming = False
+        self._ai_runtime = OllamaClient()
+        self._ai_recovery_delay = 5
+        self._ai_recovery_at = 0.0
+        self._ai_missing = False
         self._ai_timings = None
         self._build_ui()
         if not hasattr(self._events, 'resume'):
@@ -95,24 +102,26 @@ class SageController:
 
 
     def _warm_ai(self) -> None:
-        if self._ai_warming:
+        if self._drive_refresh_closed or self._ai_warming:
             return
         self._ai_warming = True
         if self._ai_status_job is not None:
             self.after_cancel(self._ai_status_job)
             self._ai_status_job = None
         self.assistant_panel.model_status.set("Local AI: Loading")
-        self.assistant_panel.set_status("Loading local AI…")
+        if not self._assistant_busy:
+            self.assistant_panel.set_status("Loading local AI…")
 
         started = time.monotonic()
         timings = None
         if os.environ.get("SAGE_AI_TIMINGS") == "1":
             timings = {"status": "loading", "started_unix_seconds": time.time()}
-            self._ai_timings = {"startup": dict(timings), "replies": []}
-            write_ai_timings(self._ai_timings)
+            if self._ai_timings is None:
+                self._ai_timings = {"startup": dict(timings), "replies": []}
+                write_ai_timings(self._ai_timings)
 
         def worker() -> None:
-            client = OllamaClient()
+            client = self._ai_runtime
             try:
                 if timings is None:
                     client.warm()
@@ -147,8 +156,11 @@ class SageController:
     def _refresh_ai_status(self) -> None:
         self._ai_status_job = None
 
+        if self._drive_refresh_closed:
+            return
+
         def worker() -> None:
-            self._events.put(("ai_status", OllamaClient().runtime_state(), None))
+            self._events.put(("ai_status", self._ai_runtime.runtime_state(), None))
 
         threading.Thread(target=worker, daemon=True, name="sage-ai-status").start()
 
@@ -177,6 +189,10 @@ class SageController:
         volume = self._volumes.get(self.drive_var.get())
         if volume is None:
             return
+        cleanup_client = getattr(self, '_cleanup_explanation_client', None)
+        if cleanup_client is not None:
+            cleanup_client.cancel()
+            self._cleanup_explanation_client = None
         self._scan_cancel.set()
         self._size_cancel.set()
         self._scan_cancel = threading.Event()
@@ -185,6 +201,7 @@ class SageController:
         generation = self._generation
         self._scan_started_at = time.monotonic()
         self._result = None
+        self._scan_fact_snapshot = None
         self._pending_size_completion = None
         self._assistant = EvidenceAssistant()
         self._conversation.cancel()
@@ -256,6 +273,20 @@ class SageController:
                         continue
                     _, state, startup_status = event[:3]
                     self.assistant_panel.model_status.set(f"Local AI: {state}")
+                    if state == "Online":
+                        self._ai_missing = False
+                        self._ai_recovery_delay = 5
+                        self._ai_recovery_at = 0.0
+                    elif event[0] == "ai_warmup_done":
+                        self._ai_recovery_at = time.monotonic() + self._ai_recovery_delay
+                        self._ai_recovery_delay = min(60, self._ai_recovery_delay * 2)
+                    elif state in {"Unloaded", "Offline"}:
+                        # A single slow health probe should not compete with an active reply.
+                        if (self._ai_missing and not self._assistant_busy
+                                and time.monotonic() >= self._ai_recovery_at):
+                            self._warm_ai()
+                            continue
+                        self._ai_missing = True
                     if len(event) > 3:
                         self._ai_timings["startup"] = event[3]
                         event[3]["status_handoff_seconds"] = round(time.monotonic()-event[4], 3)
@@ -333,8 +364,17 @@ class SageController:
                         self._pending_size_completion = event[2]
                     else:
                         self._size_finished(event[2])
+                elif kind == 'scan_facts_ready':
+                    _, _, result, facts = event
+                    if result is self._result:
+                        self._scan_fact_snapshot = (result, facts)
                 elif kind == 'cleanup_done':
                     self._cleanup_finished(*event[2:])
+                elif kind == 'cleanup_explanation':
+                    _, _, path, explanation = event
+                    changes = self.tree_panel.changes
+                    if not self._assistant_busy and not changes.affected(path):
+                        self.assistant_panel.show_cleanup_explanation(path, explanation)
                 elif kind == 'cleanup_error':
                     _, _, result, conversation, error = event
                     if result is self._result and conversation is self._conversation:
@@ -491,6 +531,15 @@ class SageController:
         if result is not self._result:
             return
         generation = self._generation
+        cancel = getattr(self, '_size_cancel', None)
+        if cancel is not None:
+
+            def collect_facts():
+                facts = build_scan_facts(result, cancel.is_set)
+                if not cancel.is_set():
+                    self._events.put(('scan_facts_ready', generation, result, facts))
+
+            threading.Thread(target=collect_facts, daemon=True, name='sage-scan-facts').start()
         self.tree_panel.refresh_loaded_rows()
         self.progress_bar.configure(mode="indeterminate")
         self.progress_bar.start(12)
@@ -544,7 +593,29 @@ class SageController:
             suggestions = [s for s in suggestions if not changes.affected(s.path)]
         buttons_started = time.monotonic()
         self.assistant_panel.write('SAGE', cleanup_report(result, suggestions))
-        self.assistant_panel.add_cleanup_actions(suggestions, self._delete_suggestion)
+        panel = self.assistant_panel
+        if suggestions and hasattr(type(panel), 'show_cleanup_explanation'):
+            panel.add_cleanup_actions(suggestions, self._delete_suggestion, track_explanations=True)
+            generation = self._generation
+            client = OllamaClient(model=conversation.client.model)
+            self._cleanup_explanation_client = client
+            rows = [{'path': item.path, 'name': item.title, 'cleanup_reason': item.reason,
+                     'contents_only': item.contents_only}
+                    for item in suggestions]
+            for item, row in zip(suggestions, rows):
+                if direct_cache_allowed(item):
+                    row.update(verdict='Removable with conditions',
+                               review_route='Clear only the recognized browser cache contents.')
+
+            def explain():
+                if client.runtime_state() == 'Online':
+                    conversation.explain_suggestions(
+                        rows, client=client, on_explanation=lambda path, prose:
+                        self._events.put(('cleanup_explanation', generation, path, prose)), timeout=180)
+
+            threading.Thread(target=explain, daemon=True, name='sage-cleanup-explanations').start()
+        else:
+            panel.add_cleanup_actions(suggestions, self._delete_suggestion)
         conversation.remember_suggestions(suggestions)
         pending = getattr(self, '_scan_timings', None)
         if pending and pending[0] == self._generation:
@@ -596,6 +667,16 @@ class SageController:
         return tuple(facts)
 
 
+    def _current_wait_facts(self, result, question):
+        snapshot = self._scan_fact_snapshot
+        if (result is None or result is not self._result or not snapshot or snapshot[0] is not result
+                or self.tree_panel.changes.stale):
+            return ()
+        terms = set(re.findall(r'\b\w{3,}\b', question.casefold()))
+        ignored = {'the', 'and', 'for', 'this', 'what', 'where', 'files', 'file', 'drive', 'can', 'show', 'find'}
+        return tuple(sorted(snapshot[1], key=lambda fact: -len(
+            (terms - ignored).intersection(re.findall(r'\b\w{3,}\b', fact.casefold())))))
+
     def _path_suggestions(self, text, cursor):
         result = self._result
         if result is None:
@@ -618,6 +699,10 @@ class SageController:
             return "Wait for the current Windows operation to finish, then ask again."
         if self._assistant_busy:
             return "I am still answering the previous question. Please try again shortly."
+        cleanup_client = getattr(self, '_cleanup_explanation_client', None)
+        if cleanup_client is not None:
+            cleanup_client.cancel()
+            self._cleanup_explanation_client = None
         self._assistant_busy = True
         self._assistant_request_id += 1
         request_id = self._assistant_request_id
@@ -625,7 +710,8 @@ class SageController:
         workflow=self.assistant_panel.request_workflow
         active_item = self.assistant_panel.get_selected_item()
         selected_paths = (active_item,) if active_item else ()
-        self.assistant_panel.begin_reply(facts_provider=self._waiting_scan_facts)
+        result = self._result
+        self.assistant_panel.begin_reply(facts_provider=lambda: self._current_wait_facts(result, question))
         started = time.monotonic()
         report = None
         if self._ai_timings is not None:
@@ -1149,8 +1235,11 @@ class SageController:
         self._scan_cancel.set()
         self._size_cancel.set()
         self._drive_refresh_closed = True
+        cleanup_client = getattr(self, '_cleanup_explanation_client', None)
+        if cleanup_client is not None:
+            cleanup_client.cancel()
         self._conversation.cancel()
-        self._conversation.client.release_owned_model()
+        self._ai_runtime.shutdown()
         if self._drive_refresh_job is not None:
             self.after_cancel(self._drive_refresh_job)
         if self._ai_status_job is not None:

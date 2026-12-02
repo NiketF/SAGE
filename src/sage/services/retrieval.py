@@ -17,6 +17,8 @@ from ..models import FileRecord, ScanResult
 from .evidence import format_bytes
 
 _WORD = re.compile(r"[\w.\-]+")
+_NTFS_METADATA_NAMES = {"$mft", "$mftmirr", "$bitmap", "$logfile", "$boot", "$secure",
+                        "$volume", "$attrdef", "$upcase", "$extend", "$badclus"}
 
 
 def _name_key(name: str) -> str:
@@ -33,7 +35,7 @@ def assess_path(path: str, system_drive: str | None = None) -> dict[str, str]:
     if not drive or not parts:
         return {"risk": "protected", "guidance": "Do not delete or move a drive root."}
     first = parts[0]
-    if first in {"$mft", "$mftmirr", "$bitmap", "$logfile", "$boot", "$secure", "$volume", "$attrdef", "$upcase", "$extend", "$badclus"}:
+    if first in _NTFS_METADATA_NAMES:
         return {"risk": "protected", "guidance": "This is NTFS filesystem metadata used to maintain the drive. $MFT records its files and folders; other NTFS metadata supports allocation, recovery, security or filesystem structure. Do not manually delete or relocate it; doing so can damage the filesystem and make files inaccessible."}
     # ponytail: path rules identify likely roles, not installed dependencies.
     # Add verified application/known-folder evidence here when available.
@@ -738,12 +740,16 @@ class ScanEvidence:
                         break
         return list(examples.values())
 
-    def scoped_items(self, path: str, limit: int = 8) -> dict:
+    def scoped_items(self, path: str, limit: int = 8, *, include_metadata=True, kind=None) -> dict:
         """Direct children only: do not mistake a tiny nested component for a candidate."""
         parent = self.inspect(path)
         if "error" in parent:
             return parent
         records = [self.result.records[frn] for frn in self.result.children.get(parent["frn"], ())]
+        if not include_metadata and parent['kind'] == 'drive':
+            records = [record for record in records if record.name.casefold() not in _NTFS_METADATA_NAMES]
+        if kind in {'files', 'folders'}:
+            records = [record for record in records if record.is_directory == (kind == 'folders')]
         biggest = heapq.nlargest(limit, records, key=lambda record: self.result.directory_sizes.get(record.frn, (0, 0))[1] if record.is_directory else record.allocated_size)
         return {"items": [self._entry(record) for record in biggest], "total_children": len(records)}
 

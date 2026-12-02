@@ -13,7 +13,7 @@ from contextlib import closing
 from pathlib import Path
 
 from .known_folders import describe
-from .cleanup import contains_software_payload
+from .cleanup import contains_credentials, contains_software_payload, credential_path
 from .driver_protection import contains_driver_files, driver_related
 from ..platform.windows.delete_access import (
     personal_folders, personal_storage_path, recycle_bin_path, registered_service_images, windows_system_path,
@@ -22,6 +22,30 @@ from .profile import version_info
 
 PAGE_SIZE = 24
 _ALL_PROTECTED = 'All files and subfolders found in this folder’s hierarchy are protected by SAGE’s cleanup policy.'
+
+
+def deletion_item_text(row, number=None):
+    """Show the policy decision and its consequence as distinct sentences."""
+    size = row.get('space')
+    if not size or size == 'pending':
+        size = 'size unavailable'
+    prefix = f'{number}. ' if number is not None else ''
+    path = f"`{row['path']}`"
+    verdict = row['verdict']
+    route = row.get('review_route')
+    if verdict == 'Keep':
+        decision = 'You should not delete this item.'
+    elif verdict == 'Removable with conditions' and route:
+        if row.get('action') == 'review_for_uninstall' or 'uninstall' in route.casefold():
+            decision = 'You can uninstall this app through its supported removal method.'
+        else:
+            decision = 'Keep the folder itself. You can remove eligible contents through the supported cleanup method.' if row.get('contents_only') else (
+                'You can use the supported removal method for this item.')
+    else:
+        decision = 'Review this item before deleting it. SAGE could not verify a removal method.'
+    impact = row.get('review_explanation') or row.get('review_impact') or row.get('cleanup_reason')
+    purpose = row.get('review_purpose') if verdict == 'Keep' and not row.get('review_explanation') else None
+    return ' '.join(part for part in (f'{prefix}**{path} ({size})**\n\n{decision}', purpose, impact, route) if part)
 _PROJECT_MARKERS = {
     'pyproject.toml': ('Python project', 'Python tools use this file for project settings and build configuration.'),
     'requirements.txt': ('Python dependency setup', 'This file usually lists the packages a Python environment needs.'),
@@ -361,6 +385,9 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
             record = result.records.get(frn)
             if not record or record.is_directory or not record.name.casefold().endswith('.exe'):
                 continue
+            executable = ntpath.splitext(record.name.casefold())[0]
+            if executable.startswith(('unins', 'uninst')) or executable in {'setup', 'install', 'installer'}:
+                continue
             if frn in result.unresolved_frns or record.attributes & 0x400:
                 continue
             path = result.path_for(frn)
@@ -368,7 +395,8 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
                 continue
             info = executable_metadata(path)
             description = ' '.join((info.get('FileDescription') or '').split())[:160]
-            if description and description.casefold() != record.name.casefold():
+            if (description and description.casefold() != record.name.casefold()
+                    and not re.search(r'\b(?:setup|uninstall(?:er)?|installer)\b', description, re.I)):
                 return {'name': record.name, 'description': description, 'product': info.get('ProductName') or ''}
             checked += 1
             if checked == 2:
@@ -391,7 +419,8 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
         exact_apps = [app for app in owners if ntpath.normcase(ntpath.normpath(app['location'])) == path_key]
         nested_apps = [app for app in verified_apps if within(app['location'], path)
                        and ntpath.normcase(ntpath.normpath(app['location'])) != path_key]
-        driver = driver_related(path, *(owner['name'] for owner in owners), vendor_hints=False)
+        driver = (driver_related(path, *(owner['name'] for owner in owners), vendor_hints=False)
+                  or ('installer2' in parts and driver_related(path)))
         application_area = policy['category'] == 'application_removal_review'
         if application_area or exact_apps:
             driver = driver or any(driver_related(image, name, vendor_hints=False) for image, name in dependencies)
@@ -417,30 +446,49 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
             or ((cleanup or entry['kind'] == 'file') and contains_software_payload(evidence.result, entry['frn']))
         )
         recycle = recycle_bin_path(path)
-        protected = (driver or own or nested or managed or shared_runtime or sensitive_windows or recycle
+        credential = (credential_path(path) or bool(
+            cleanup and entry['kind'] == 'folder' and contains_credentials(evidence.result, entry['frn'])))
+        protected = (driver or credential or own or nested or managed or shared_runtime or sensitive_windows or recycle
                      or policy['category'] == 'system_managed' or package_area)
         software_products = set()
         software_services = []
-        if (not secondary and dependencies and not protected and not personal_data and entry['kind'] == 'folder'
+        app_publisher = (exact_apps[0].get('publisher') or '').strip().casefold() if len(exact_apps) == 1 else ''
+        if (dependencies and not protected and not personal_data and entry['kind'] == 'folder'
                 and not entry.get('is_reparse_point') and not windows_system_path(path)
-                and (application_area or exact_apps)):
+                and (exact_apps or application_area and not secondary)):
             for image, name in dependencies:
                 info = executable_metadata(image)
                 product = ' '.join((info.get('ProductName') or '').split())[:120]
                 publisher = (info.get('CompanyName') or '').strip()
-                if product and publisher and not driver_related(image, product, vendor_hints=False):
+                if (product and publisher and not windows_system_path(image)
+                        and not driver_related(image, name, product, publisher)
+                        and not driver_related(ntpath.join(ntpath.dirname(image), publisher))
+                        and (not app_publisher or publisher.casefold() == app_publisher)
+                        and publisher.casefold() not in {'microsoft', 'microsoft corporation'}):
                     software_products.add(product)
                     software_services.append({
                         'path': image, 'name': name, 'product': product,
                         'description': ' '.join((info.get('FileDescription') or '').split())[:160],
                     })
-        if protected or software_on_secondary or (dependencies and not software_products):
+        optional_service_app = (
+            services_complete and len(exact_apps) == len(owners) == 1 and not nested_apps
+            and bool(dependencies) and len(software_services) == len(dependencies)
+            and bool(app_publisher)
+            and exact_apps[0].get('uninstall_available') and exact_apps[0].get('uninstall_string')
+        )
+        if (protected or (software_on_secondary and not optional_service_app)
+                or (dependencies and len(software_services) != len(dependencies))):
             verdict = 'Keep'
+            if credential:
+                impact = 'You could lose access to accounts or services if removal deletes stored credentials or configuration.'
+            if dependencies and cleanup and entry['kind'] != 'drive':
+                impact = 'Keep this item while Windows has a service or driver registered here.'
         elif software_products:
             role = 'A registered service here reports that it supports ' + ', '.join(sorted(software_products)[:3]) + '.'
             impact = 'Deleting the folder directly can break that software and leave the service registered.'
-            if len(exact_apps) == 1 and not nested_apps and exact_apps[0].get('uninstall_string'):
-                route = 'If you no longer need this software, review its registered entry in Windows Installed apps.'
+            if optional_service_app:
+                verdict = 'Removable with conditions'
+                route = 'If you no longer need this software, uninstall it through Windows Installed apps.'
             else:
                 impact += ' If you no longer need it, check the owning software’s removal instructions. An uninstall route for this folder is unverified.'
         elif cleanup:
@@ -465,7 +513,7 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
             impact += ' Personal storage is excluded from cleanup.'
         if recycle:
             impact = 'Windows keeps items here so you can restore them. Emptying the Recycle Bin removes that option.'
-        if software_on_secondary and not protected:
+        if software_on_secondary and not protected and not optional_service_app:
             impact += ' This location has evidence of installed software, a service, or runnable program files. Keep it out of cleanup.'
         if shared_runtime:
             role = 'This location can hold a shared application runtime or components.'
@@ -563,6 +611,7 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
                    and verdict != 'Keep' and not software_services and not personal_data
                    and not any(description for _, description in app_details) else None)
         return {'path': path, 'kind': entry['kind'], 'size': entry.get('allocated_display', 'pending'),
+                'allocated': entry.get('allocated_bytes'),
                 'status': status, 'verdict': verdict, 'removal_route': route, 'contents_only': contents_only,
                 'role': purpose or role, 'purpose': purpose, 'impact': impact,
                 'driver_related': driver, 'sensitive_descendants': len(nested), 'service_dependencies': len(dependencies),
@@ -756,8 +805,8 @@ def brief_review(report, *, contents=False, explanation='', option_page=()):
         heading = 'No. Keep the folder itself. You can review its contents for cleanup.'
     lines = [f"**{heading}** `{target['path']}`"]
     if explanation:
-        lines.append(explanation)
-        if target['verdict'] != 'Needs review' or target['software_review']:
+        lines.append(' '.join(explanation.split()))
+        if target['verdict'] == 'Keep':
             lines.append(target['impact'])
     else:
         lines.extend([target['purpose'] or target['role'], target['impact']])
@@ -768,21 +817,21 @@ def brief_review(report, *, contents=False, explanation='', option_page=()):
 
 def _entry_review_text(row):
     size = row['size'] if row['size'] not in {None, 'pending'} else 'size unavailable'
-    lines = [f"**`{row['path']}` ({size})**", f"**Verdict:** {row['verdict']}"]
+    lines = [f"**`{row['path']}` ({size})** · {row['verdict']}"]
     names = row.get('contents_examples', ())
     if names:
         entries = 'entry' if row['contents_count'] == 1 else 'entries'
-        lines.append(f"**Inside:** {row['contents_count']:,} direct {entries}, including "
+        lines.append(f"The scan found {row['contents_count']:,} direct {entries}, including "
                      + ', '.join(f'`{name}`' for name in names) + '.')
     role, impact = recommendation_explanation(row)
     if not (names and role.startswith('Folder containing')):
-        lines.append(f'**Purpose:** {role}')
-    lines.append(f"**Impact:** {impact}")
+        lines.append(role)
+    lines.append(impact)
     if row['removal_route']:
-        lines.append(f"**Action:** {row['removal_route']}")
+        lines.append(row['removal_route'])
     elif row.get('software_services') and row['verdict'] != 'Keep':
-        lines.append('**Action:** Check the owning app’s removal instructions. An uninstall route was not verified here.')
-    return '\n'.join(lines)
+        lines.append('Check the owning app’s removal instructions. An uninstall route was not verified here.')
+    return lines[0] + '\n\n' + ' '.join(lines[1:])
 
 
 def recommendation_explanation(row):

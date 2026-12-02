@@ -81,14 +81,6 @@ SYSTEM_INSTRUCTIONS = (
     "No file contents or RAG references have been read unless they appear in evidence. "
     "Never perform delete, move, rename, modify, or write operations."
 )
-STORAGE_QUESTION = re.compile(
-    r"\b(?:file|files|folder|folders|drive|disk|storage|space|size|allocated|delete|remove|erase|wipe|"
-    r"move|relocate|scan|cache|temp|cleanup|windows|programdata|recycle|restore|path|directory|"
-    r"inside|contents|consist|using|taking|free up|big|large|how large|how big|"
-    r"what is this|what's this|what is it|what's it|explain|describe|inspect|selected|selection|"
-    r"largest|biggest|overview|summary)\b",
-    re.I,
-)
 _VAGUE_ITEM = re.compile(
     r"(?:the\s+)?(?:some(?:\s+other)?|a|an|any|another)?\s*(?:folder|file|item|directory)s?",
     re.I,
@@ -99,11 +91,6 @@ _VAGUE_PLACE = re.compile(
 )
 CHAT_REDIRECT = (
     "That's not a question about this drive. Ask about a folder, a path, or whether something can be deleted or moved."
-)
-_NOT_A_FOLDER_NAME = re.compile(
-    r"\b(?:good|guy|gay|being|looking|hot|sexy|idiot|osama|laden|weather|love|hate|pretty|"
-    r"beautiful|ugly|cute|handsome|attractive|marry|kiss|date|people|person|human)\b",
-    re.I,
 )
 _CHAT_QUESTION = re.compile(
     r"^\s*(?:am i|are you|are we|do you|who (?:is|are|was)|what am i|was |is being |are they)\b",
@@ -200,8 +187,7 @@ class OllamaClient:
             return False, None
 
     def release_owned_model(self):
-        process = self._server_process
-        if self.model not in self._owned_residency and (process is None or process.poll() is not None):
+        if self.model not in self._owned_residency:
             return
         self._owned_residency.discard(self.model)
         request = urllib.request.Request(OLLAMA_CHAT_URL.rsplit('/', 1)[0]+'/generate',
@@ -215,7 +201,28 @@ class OllamaClient:
             pass
 
     @classmethod
-    def _ensure_server(cls, timings=None):
+    def stop_owned_server(cls):
+        with cls._start_lock:
+            process, cls._server_process = cls._server_process, None
+            if process is None or process.poll() is not None:
+                return False
+            try:
+                process.terminate()
+                process.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                cls._server_process = process
+                return False
+            return True
+
+    def shutdown(self):
+        self.cancel()
+        if self.stop_owned_server():
+            self._owned_residency.discard(self.model)
+        else:
+            self.release_owned_model()
+
+    @classmethod
+    def _ensure_server(cls, timings=None, *, cancelled=None):
         """Start the installed local runtime once; never install or download it."""
         endpoint=urllib.parse.urlsplit(OLLAMA_CHAT_URL)
         if endpoint.hostname not in {'localhost','127.0.0.1','::1'}:return
@@ -224,6 +231,8 @@ class OllamaClient:
                 with socket.create_connection((endpoint.hostname,endpoint.port or 11434),timeout=.25):return True
             except OSError:return False
         with cls._start_lock:
+            if cancelled is not None and cancelled.is_set():
+                raise RuntimeError('Local AI startup was cancelled.')
             if listening():
                 if timings is not None:
                     timings['server_source']='already_running'
@@ -257,7 +266,10 @@ class OllamaClient:
             while time.monotonic()<deadline:
                 if listening():return
                 if cls._server_process.poll() is not None:break
-                time.sleep(.1)
+                if cancelled is None:
+                    time.sleep(.1)
+                elif cancelled.wait(.1):
+                    raise RuntimeError('Local AI startup was cancelled.')
             raise RuntimeError('The installed Ollama runtime did not become available. Check its startup before asking again.')
 
     @staticmethod
@@ -382,7 +394,7 @@ class OllamaClient:
                 response = self.transport(payload)
             else:
                 if state == "Offline":
-                    self._ensure_server()
+                    self._ensure_server(cancelled=self._cancelled)
                 first_wait = OLLAMA_WARM_FIRST_OUTPUT_SECONDS if resident else OLLAMA_MODEL_LOAD_TIMEOUT_SECONDS
                 response = self._request(payload, receive, timeout_seconds=timeout_seconds,
                                          on_connection=self._bind_socket, first_output_wait=first_wait)
@@ -424,7 +436,7 @@ class OllamaClient:
         try:
             server_started=time.monotonic()
             try:
-                self._ensure_server(timings)
+                self._ensure_server(timings, cancelled=self._cancelled)
             finally:
                 timings['server_wait_seconds']=round(time.monotonic()-server_started,3)
             opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -439,11 +451,14 @@ class OllamaClient:
             running = self.running_model()
             resident = self.transport is not None or running is not None
             timings['already_resident'] = resident
-            if not messages and running and running.get('context_length') == self._runtime_options()['num_ctx']:
+            options = self._runtime_options()
+            loaded_context = (running or {}).get('context_length')
+            if not messages and loaded_context in {4096, 8192} and loaded_context >= options['num_ctx']:
+                options = self._runtime_options(loaded_context)
                 timings['resident_context_reused'] = True
 
             # Empty /generate is Ollama's preload operation, as used by the CLI.
-            payload['options'] = self._runtime_options()
+            payload['options'] = options
             if messages:
                 payload['options']['num_predict'] = 1
             endpoint = OLLAMA_CHAT_URL if messages else OLLAMA_CHAT_URL.rsplit('/', 1)[0] + '/generate'
@@ -452,6 +467,8 @@ class OllamaClient:
             attempt_started = time.monotonic()
             attempt = {'gpu_layers_requested': -1, 'status': 'failed'}
             try:
+                if self._cancelled.is_set():
+                    raise RuntimeError('Local AI startup was cancelled.')
                 with opener.open(request, timeout=OLLAMA_MODEL_LOAD_TIMEOUT_SECONDS) as response:
                     data = json.loads(response.read(65536))
                 if not data.get('done') or data.get('error'):
@@ -459,6 +476,8 @@ class OllamaClient:
                 attempt['status'] = 'complete'
                 if not resident:
                     self._owned_residency.add(self.model)
+                    if self._cancelled.is_set():
+                        self.release_owned_model()
                 if type(data.get('load_duration')) is int:
                     attempt['ollama_load_seconds'] = round(data['load_duration'] / 1e9, 3)
             except (OSError, ValueError, RuntimeError) as exc:
@@ -603,17 +622,17 @@ class ConversationAssistant:
             return None
         if len(question.strip()) < 2:
             return None
-        storage = bool(STORAGE_QUESTION.search(question))
-        if _CHAT_QUESTION.search(question) and not storage:
+        if self._request(question)['task'] != 'explain' or self._size_question(question):
+            return None
+        if _CHAT_QUESTION.search(question):
             self._pending = None
             return CHAT_REDIRECT
-        if _NOT_A_FOLDER_NAME.search(question) and not storage:
-            self._pending = None
-            return CHAT_REDIRECT
-        if storage:
+        if re.fullmatch(r"\s*what(?: is|'s)\s+(?:this|that|it)[?.!\s]*", question, re.I):
             return None
         name = self._name_in(question)
         if name and self._usable_folder_name(name) and self.evidence and (self._resolve(name) or self.evidence.loose_folders(name)):
+            return None
+        if self.evidence and self.evidence.named_folders(question):
             return None
         self._pending = None
         return CHAT_REDIRECT
@@ -622,8 +641,6 @@ class ConversationAssistant:
     def _usable_folder_name(name: str) -> bool:
         text = name.strip()
         if not text or len(text) > 80:
-            return False
-        if _NOT_A_FOLDER_NAME.search(text):
             return False
         if len(text.split()) > 4:
             return False
@@ -655,7 +672,7 @@ class ConversationAssistant:
                 paths.append(value.rstrip(" .!,;"))
                 continue
             words = value.split(" ")
-            clause = r"(?:should|can|could|what|does|do|is|are|uses|holds|contains|takes|safe to|to free|to save|for cleanup|in|inside|under|within|instead|somewhere else)\b"
+            clause = r"(?:should|can|could|what|does|do|is|are|uses|holds|contains|takes|removable|safe to|to free|to save|for cleanup|in|inside|under|within|instead|somewhere else)\b"
             prefix = next((candidate for end in range(len(words) - 1, 0, -1)
                            if (re.match(clause, " ".join(words[end:]), re.I)
                                or (" ".join(words[end:]).strip() == "to" and re.match(r'[A-Za-z]:\\', text[match.end():])))
@@ -666,7 +683,7 @@ class ConversationAssistant:
                 continue
             enclosed = match.start() > 0 and text[match.start() - 1] in '"\x60\x27'
             if not enclosed:
-                value = re.split(r"\s+(?=(?:should|can|could|what|does|do|is|are|uses|holds|contains|takes|safe to|to free|to save|for cleanup|instead)\b)", value, maxsplit=1, flags=re.I)[0]
+                value = re.split(r"\s+(?=(?:should|can|could|what|does|do|is|are|uses|holds|contains|takes|removable|safe to|to free|to save|for cleanup|instead)\b)", value, maxsplit=1, flags=re.I)[0]
                 if quoted:
                     for suggestion in self.cleanup_suggestions():
                         value = re.split(r"\s+(?:[—–-]\s*)?" + re.escape(suggestion.title) + r"\b", value, maxsplit=1, flags=re.I)[0]

@@ -11,6 +11,54 @@ except ImportError:
 
 @unittest.skipIf(QApplication is None, 'Qt unavailable')
 class QtRuntimeTests(unittest.TestCase):
+    def test_model_loss_recovers_when_idle_and_shutdown_releases_runtime(self):
+        from sage.ui.application import SageController
+        from sage.ui.qt_application import QtApplication
+
+        with patch.dict(os.environ, {'QT_QPA_PLATFORM': 'offscreen'}):
+            app = QApplication.instance() or QApplication([])
+        with patch.object(SageController, '_warm_ai') as warm, \
+             patch.object(QtApplication, '_load_volumes'), patch.object(QtApplication, '_bring_to_front'):
+            window = QtApplication()
+            with patch.object(window._ai_runtime, 'shutdown') as shutdown:
+                window._assistant_busy = True
+                for _ in range(2):
+                    window._events.put(('ai_status', 'Unloaded', None))
+                    window._drain_events()
+                warm.assert_called_once()
+                window._assistant_busy = False
+                window._events.put(('ai_status', 'Unloaded', None))
+                window._drain_events()
+                self.assertEqual(warm.call_count, 2)
+                window.close()
+                shutdown.assert_called_once()
+
+    def test_explanation_appears_below_its_suggestion_with_existing_actions(self):
+        from sage.services.cleanup import CleanupSuggestion
+        from sage.ui.application import SageController
+        from sage.ui.qt_application import QtApplication
+
+        with patch.dict(os.environ, {'QT_QPA_PLATFORM': 'offscreen'}):
+            app = QApplication.instance() or QApplication([])
+        with patch.object(SageController, '_warm_ai'), patch.object(QtApplication, '_load_volumes'), \
+                patch.object(QtApplication, '_bring_to_front'):
+            window = QtApplication()
+            try:
+                chat = window.assistant_panel
+                first, second = r'E:\First', r'E:\Second'
+                chat.add_cleanup_actions(
+                    [CleanupSuggestion(path, path, 'Original reason.', 100) for path in (first, second)],
+                    Mock(), track_explanations=True)
+                chat.show_cleanup_explanation(second, 'Second explanation.')
+                chat.show_cleanup_explanation(first, 'First explanation.')
+                text = chat.transcript.toPlainText()
+                self.assertLess(text.index('First explanation.'), text.index(second))
+                self.assertLess(text.index(second), text.index('Second explanation.'))
+                self.assertEqual(text.count('Show in Explorer'), 2)
+            finally:
+                window.close()
+                app.processEvents()
+
     def test_local_ai_standing_by_and_offline_expose_recovery_in_header(self):
         from PySide6.QtCore import Qt
         from PySide6.QtTest import QTest
@@ -90,7 +138,7 @@ class QtRuntimeTests(unittest.TestCase):
         action.args[1]()
         confirm.assert_called_once_with(cache)
 
-    def test_shift_shows_mentions_and_ctrl_v_pastes_normally(self):
+    def test_alt_shows_mentions_and_ctrl_v_pastes_normally(self):
         from PySide6.QtCore import Qt
         from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QWidget
@@ -110,11 +158,46 @@ class QtRuntimeTests(unittest.TestCase):
         QTest.keyClick(composer, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
         self.assertEqual(composer.toPlainText(), 'Doc')
         suggest.assert_not_called()
-        QTest.keyPress(composer, Qt.Key.Key_Shift)
-        QTest.qWait(70)
+        self.assertIn('Alt', composer.placeholderText())
+        QTest.keyClick(composer, Qt.Key.Key_Shift)
+        self.assertTrue(composer._popup.isHidden())
+        QTest.keyClick(composer, Qt.Key.Key_Alt)
         self.assertTrue(composer._popup.isVisible())
-        QTest.keyRelease(composer, Qt.Key.Key_Shift)
+        QTest.keyClick(composer, Qt.Key.Key_Down)
+        QTest.keyClick(composer, Qt.Key.Key_Tab)
+        self.assertIn(r'C:\Docs', composer.toPlainText())
         parent.close()
+
+    def test_drive_facts_only_show_during_slow_reply(self):
+        from types import SimpleNamespace
+        from sage.ui.application import SageController
+        from sage.ui.qt_application import QtApplication
+
+        app = QApplication.instance() or QApplication([])
+        with patch.object(SageController, '_warm_ai'), patch.object(QtApplication, '_load_volumes'), \
+                patch.object(QtApplication, '_bring_to_front'):
+            window = QtApplication()
+            try:
+                window._result = SimpleNamespace(volume=SimpleNamespace(drive='E:'))
+                chat = window.assistant_panel
+                provider = Mock(return_value=('The scan found 2 PDFs.', 'Largest measured ZIP file: 4 GB.'))
+                chat.begin_reply(facts_provider=provider)
+                self.assertTrue(chat._fact_row.isHidden())
+                self.assertEqual(chat._fact_timer.interval(), 5000)
+                provider.assert_not_called()
+                chat._fact_timer.timeout.emit()
+                self.assertFalse(chat._fact_row.isHidden())
+                self.assertIn('E: scan', chat._fact_text.text())
+                self.assertIn('2 PDFs', chat._fact_text.text())
+                chat._next_fact.click()
+                self.assertIn('4 GB', chat._fact_text.text())
+                chat.finish_reply('Done.')
+                self.assertTrue(chat._fact_row.isHidden())
+                self.assertFalse(chat._fact_timer.isActive())
+                self.assertNotIn('2 PDFs', chat.transcript.toPlainText())
+            finally:
+                window.close()
+                app.processEvents()
 
     def test_normal_launch_uses_qt_without_switch(self):
         from sage import __main__ as startup

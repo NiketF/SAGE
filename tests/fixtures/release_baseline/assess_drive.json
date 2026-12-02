@@ -1,0 +1,9 @@
+{
+  "reply": "**Verified findings for `C:\\`**\n\nC: capacity: 1.0 GB. Used: 512 MB (50.0%). Free: 512 MB. Measured now by Windows.\n\nRetained scan: 8 files and 19 folders.\n\nMeasured file allocation: 255 MB; this is distinct from live volume usage.\n\n\nLargest direct items by measured disk allocation:\n\n1. `C:\\Windows` (110 MB) — Windows operating system files.\n\n2. `C:\\Users` (81.0 MB) — Container of all user profiles.\n\n3. `C:\\Work` (64.0 MB)\n\n**Cleanup review by disk space (1–3 of 3)**\n\n1. **Download** · `C:\\Windows\\SoftwareDistribution\\Download` (100 MB). Windows Update stores downloaded update packages here before installing them. Windows may need to download update files again. Use Settings > System > Storage > Temporary files if Windows offers this item.\n\n2. **Browser cache** · `C:\\Users\\Ada\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache` (80.0 MB). The browser stores parts of websites here so they can load faster next time. The browser may download site content again. Keep the whole profile and its saved data. In the browser settings, select only Cached images and files when clearing browsing data.\n\n3. **node_modules (project dependencies)** · `C:\\Work\\Editor\\node_modules` (60.0 MB). A node_modules folder beside package.json. Preserve source and local changes; verify dependencies and any private packages remain available before removal.\n\nNeeds review means SAGE found no verified removal method for that entry.\n\nSizes show measured disk use. Some entries overlap, and the space you can free depends on what you remove.\n\nLive used capacity cannot be explained solely by the sampled largest items. The retained hierarchy and Windows volume usage measure different things.\n\nOwnership, active use, dependencies and backups are not established by scan metadata.",
+  "actions": [
+    {
+      "label": "Explain findings with AI",
+      "question": "show AI assessment explanation"
+    }
+  ]
+}

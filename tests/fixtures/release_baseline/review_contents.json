@@ -1,0 +1,26 @@
+{
+  "reply": "**Contents and deletion impact review**\n\nEntries are ordered by measured disk space, largest first. These verdicts describe impact and cleanup routes. This review does not check Windows delete access.\n\n**`C:\\Work\\Editor` (64.0 MB) — Keep**\nProject folder: Node.js project (observed `package.json`); Git working tree (observed `.git`). Deleting it loses source, local changes and project configuration. Preserve required code, repository state and a reproducible environment first. Contains 1 catalogued sensitive descendant(s), including `C:\\Work\\Editor\\.git`. Do not delete the whole folder.\n\n**`C:\\Work\\Editor\\node_modules` (60.0 MB) — Needs review**\nPath suggests a development environment or dependency directory. Deletion can break imports, tools and builds. Verify a reproducible dependency setup and preserve local changes first.\n\n**`C:\\Work\\Editor\\notes.txt` (2.0 MB) — Needs review**\nDocument, media or user data, inferred from its extension. Deletion loses this copy. Confirm that you no longer need it and that any required backup is usable.\n\n**`C:\\Work\\Editor\\.git` (1.0 MB) — Keep**\nGit repository metadata. Fixture restriction for repository metadata. Deleting it can lose local history, branches, configuration and repository state. Keep it with the project. Catalogued sensitive item — keep or resolve the recorded restriction.\n\n**`C:\\Work\\Editor\\package.json` (1.0 MB) — Needs review**\nNode.js tools use this file for package details, dependencies and script definitions. Removing this configuration can break builds, setup or tools that read it.\n\nDirect entries reviewed on this page: 1–4 of 4. Nested folders need their own contents review; they are not cleared for deletion by this page.",
+  "target_verdict": "Keep",
+  "items": [
+    {
+      "path": "C:\\Work\\Editor\\node_modules",
+      "verdict": "Needs review",
+      "removal_route": null
+    },
+    {
+      "path": "C:\\Work\\Editor\\notes.txt",
+      "verdict": "Needs review",
+      "removal_route": null
+    },
+    {
+      "path": "C:\\Work\\Editor\\.git",
+      "verdict": "Keep",
+      "removal_route": null
+    },
+    {
+      "path": "C:\\Work\\Editor\\package.json",
+      "verdict": "Needs review",
+      "removal_route": null
+    }
+  ]
+}

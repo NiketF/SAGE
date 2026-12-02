@@ -26,6 +26,15 @@ _DIRECT_BROWSER_CACHE = re.compile(
 )
 
 
+def credential_path(path: str) -> bool:
+    """Recognize common credential locations from names only."""
+    parts = ntpath.normcase(ntpath.normpath(path)).split('\\')
+    return (any(part in {'.ssh', '.aws', '.azure', 'credentials', 'secrets', '.env',
+                         'login data', 'key4.db', 'logins.json'} or part.startswith('.env.')
+                for part in parts)
+            or ntpath.splitext(parts[-1])[1] in {'.kdbx', '.p12', '.pfx', '.keystore'})
+
+
 @dataclass(frozen=True, slots=True)
 class CleanupSuggestion:
     path: str
@@ -168,6 +177,10 @@ def contains_software_payload(result: ScanResult, frn: int) -> bool:
                for record in _scope_records(result, frn))
 
 
+def contains_credentials(result: ScanResult, frn: int) -> bool:
+    return any(credential_path(record.name) for record in _scope_records(result, frn))
+
+
 def find_cleanup_suggestions(
     result: ScanResult, limit: int | None = MAX_SUGGESTIONS, minimum: int = MIN_SUGGESTION_BYTES,
     *, scope: str | None = None, scope_frn: int | None = None, blocked_paths: tuple[str, ...] = ()
@@ -203,7 +216,7 @@ def find_cleanup_suggestions(
                 break
             if relative is None:
                 path = result.path_for(record.frn)
-                if (path is None or windows_system_path(path, include_ancestors=True)
+                if (path is None or credential_path(path) or windows_system_path(path, include_ancestors=True)
                         or personal_storage_path(path, personal)):
                     break
                 key = ntpath.normcase(ntpath.normpath(path)).rstrip("\\") + "\\"
@@ -218,6 +231,8 @@ def find_cleanup_suggestions(
                 if rule.sibling and not _has_sibling(result, record.parent_frn, rule.sibling):
                     break
                 if driver_related(path, rule.title) or contains_driver_files(result, record.frn):
+                    break
+                if record.is_directory and contains_credentials(result, record.frn):
                     break
                 if secondary and contains_software_payload(result, record.frn):
                     break

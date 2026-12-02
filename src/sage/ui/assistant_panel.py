@@ -223,11 +223,11 @@ class AssistantPanel(ttk.Frame):
         self._suggestion_text = None
         self._suggestion_job = None
         self._suggestion_popup = None
-        self._left_ctrl = False
-        self._ctrl_completion = False
+        self._left_alt = False
+        self._alt_completion = False
         if suggest is not None:
             self.question.bind("<KeyPress>", self._suggestion_key, add="+")
-            self.question.bind("<KeyRelease-Control_L>", self._left_ctrl_up, add="+")
+            self.question.bind("<KeyRelease-Alt_L>", self._left_alt_up, add="+")
             self.question.bind("<KeyRelease>", self._schedule_suggestions, add="+")
             self.question.bind("<Down>", self._move_suggestion)
             self.question.bind("<Up>", self._move_suggestion)
@@ -245,7 +245,7 @@ class AssistantPanel(ttk.Frame):
         self.stop_button=ttk.Button(btn_frame,text="Stop",width=6,state="disabled",command=lambda:self.on_cancel() if self.on_cancel else None)
         self.stop_button.grid(row=1,column=0,sticky="ew",pady=(6,0))
 
-        ttk.Label(composer, text="Enter to send   ·   Shift+Enter for a new line   ·   Hold Left Ctrl for suggestions", style="Hint.TLabel").grid(
+        ttk.Label(composer, text="Enter to send   ·   Shift+Enter for a new line   ·   Press Alt to mention a file or folder", style="Hint.TLabel").grid(
             row=1, column=0, sticky="w", pady=(3, 0)
         )
 
@@ -591,25 +591,27 @@ class AssistantPanel(ttk.Frame):
         self.question.insert("insert", "\n")
         return "break"
 
-    def _left_ctrl_up(self, _event=None):
-        self._left_ctrl = False
+    def _left_alt_up(self, _event=None):
+        self._left_alt = False
 
     def _suggestion_key(self, event):
-        if event.keysym == "Control_L":
-            self._left_ctrl = True
-            return None
-        if not self._left_ctrl:
+        if event.keysym == "Alt_L":
+            self._left_alt = True
+            self._alt_completion = True
+            self._schedule_suggestions()
+            return "break"
+        if not self._left_alt:
             if event.char and event.char.isprintable() or event.keysym in {"BackSpace", "Delete"}:
-                self._ctrl_completion = False
+                self._alt_completion = False
                 self._close_suggestions()
             return None
         if event.keysym in {"BackSpace", "Delete"}:
-            self._ctrl_completion = True
+            self._alt_completion = True
             return None
         plain = self._completion_char(event)
         if plain is None:
             return None
-        self._ctrl_completion = True
+        self._alt_completion = True
         self.question.insert("insert", plain)
         self._schedule_suggestions()
         return "break"
@@ -627,7 +629,7 @@ class AssistantPanel(ttk.Frame):
         }.get(symbol)
 
     def _schedule_suggestions(self, _event=None):
-        if not self._ctrl_completion:
+        if not self._alt_completion:
             return
         text = self.question.get("1.0", "end-1c")
         if text == self._suggestion_text:
@@ -642,7 +644,7 @@ class AssistantPanel(ttk.Frame):
         self._suggestion_job = None
         if not self.winfo_exists():
             return
-        if not self._ctrl_completion or self._suggest is None or self._busy:
+        if not self._alt_completion or self._suggest is None or self._busy:
             self._close_suggestions()
             return
         cursor = len(self.question.get("1.0", "insert"))

@@ -464,7 +464,7 @@ class RetainedTree(QTreeWidget):
 
 
 class Composer(QTextEdit):
-    """Question box with Shift-triggered path suggestions."""
+    """Question box with Alt-triggered path suggestions."""
 
     def __init__(self, parent, submit, suggest=None):
         super().__init__(parent)
@@ -473,11 +473,11 @@ class Composer(QTextEdit):
         self._fragment = None
         self._armed = False
         self._applying = False
-        self._shift_completion = False
+        self._alt_completion = False
         self.setAcceptRichText(False)
         self.setObjectName("chatComposer")
-        self.setPlaceholderText("Hold Shift to mention a file or folder…")
-        self.setToolTip("Type part of a name, then hold Shift for file and folder suggestions.")
+        self.setPlaceholderText("Press Alt to mention a file or folder…")
+        self.setToolTip("Type part of a name, then press Alt for file and folder suggestions.")
         self.setAccessibleName("Ask SAGE")
         self.setFixedHeight(48)
         self._popup = QListWidget(parent)
@@ -495,7 +495,7 @@ class Composer(QTextEdit):
     def _schedule_suggestions(self):
         if self._applying:
             return
-        if not self._shift_completion:
+        if not self._alt_completion:
             self._timer.stop()
             self._popup.hide()
             self._armed = False
@@ -503,7 +503,7 @@ class Composer(QTextEdit):
         self._timer.start()
 
     def _refresh_suggestions(self):
-        if self._applying or self._suggest is None or not self._shift_completion:
+        if self._applying or self._suggest is None or not self._alt_completion:
             self._popup.hide()
             self._armed = False
             return
@@ -541,7 +541,7 @@ class Composer(QTextEdit):
         if not path or self._fragment is None:
             return
         updated, position = apply_suggestion(self.toPlainText(), self._fragment, path)
-        self._shift_completion = False
+        self._alt_completion = False
         self._applying = True
         self.setPlainText(updated)
         cursor = self.textCursor()
@@ -584,7 +584,7 @@ class Composer(QTextEdit):
         shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         if self._popup.isVisible() and self._popup.count():
             if event.key() == Qt.Key.Key_Escape:
-                self._shift_completion = False
+                self._alt_completion = False
                 self._popup.hide()
                 self._armed = False
                 return
@@ -595,18 +595,27 @@ class Composer(QTextEdit):
                 self._accept_current()
                 return
         if enter and not shift:
-            self._shift_completion = False
+            self._alt_completion = False
             self._popup.hide()
             self._armed = False
             self.submit()
             return
-        if event.key() == Qt.Key.Key_Shift:
-            self._shift_completion = True
+        alt = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+        other_modifiers = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier
+        if event.key() == Qt.Key.Key_Alt and not event.modifiers() & other_modifiers:
+            self._alt_completion = True
             self._refresh_suggestions()
-        elif event.text() or event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
-            other_modifiers = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier
-            self._shift_completion = shift and not bool(event.modifiers() & other_modifiers)
+            event.accept()
+            return
+        if event.text() or event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+            self._alt_completion = alt and not bool(event.modifiers() & other_modifiers)
         super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key.Key_Alt:
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
 
 
 class DriveChart(QWidget):
@@ -650,11 +659,16 @@ class Chat(QWidget):
         self._reply_start = None
         self._buffer = []
         self._chat_actions = {}
+        self._cleanup_explanation_positions = {}
         self._next_action = 0
         self._ai_ready = False
         self._local_ai_state = "Loading"
         self._batch = QTimer(self, interval=32)
         self._batch.timeout.connect(self._flush)
+        self._fact_timer = QTimer(self, interval=5000)
+        self._fact_timer.timeout.connect(self._show_next_fact)
+        self._facts_provider = None
+        self._fact_index = 0
 
         panel = QVBoxLayout(self)
         panel.setContentsMargins(6, 0, 0, 0)
@@ -706,6 +720,18 @@ class Chat(QWidget):
         composer = QVBoxLayout(footer)
         composer.setContentsMargins(12, 8, 12, 9)
         composer.setSpacing(6)
+        self._fact_row = QFrame()
+        self._fact_row.setObjectName("driveFacts")
+        fact_layout = QHBoxLayout(self._fact_row)
+        self._fact_text = plain_label()
+        self._fact_text.setWordWrap(True)
+        self._fact_text.setAccessibleName("Facts from the current drive scan")
+        fact_layout.addWidget(self._fact_text, 1)
+        self._next_fact = Button("Next fact")
+        self._next_fact.clicked.connect(self._show_next_fact)
+        fact_layout.addWidget(self._next_fact)
+        composer.addWidget(self._fact_row)
+        self._fact_row.hide()
         self.target = plain_label()
         self.target.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.target.setWordWrap(True)
@@ -867,7 +893,24 @@ class Chat(QWidget):
             self._insert(f"*{phase}*", replace=True, formatted=True)
 
     def clear_wait_facts(self):
-        """The Qt transcript shows backend progress without rotating scan facts."""
+        self._fact_timer.stop()
+        self._facts_provider = None
+        self._fact_row.hide()
+
+    def _show_next_fact(self):
+        facts = self._facts_provider() if self._facts_provider else ()
+        if not facts:
+            self._fact_row.hide()
+            return
+        index = self._fact_index % len(facts)
+        result = self.window._result
+        if result is None:
+            self._fact_row.hide()
+            return
+        self._fact_text.setText(f"{result.volume.drive} scan · {index + 1}/{len(facts)}\n{facts[index]}")
+        self._next_fact.setVisible(len(facts) > 1)
+        self._fact_row.show()
+        self._fact_index += 1
 
     def begin_reply(self, facts_provider=None):
         self.set_reply_context(None, [])
@@ -880,6 +923,11 @@ class Chat(QWidget):
         self.assess.setEnabled(False)
         self.stop_button.setEnabled(True)
         self.stop_button.show()
+        self.clear_wait_facts()
+        if facts_provider:
+            self._facts_provider = facts_provider
+            self._fact_index = 0
+            self._fact_timer.start()
 
     def append_reply(self, text):
         if self._reply_start is not None:
@@ -972,7 +1020,7 @@ class Chat(QWidget):
         else:
             self.set_status("This action is out of date. Refresh the drive analysis.")
 
-    def add_cleanup_actions(self, suggestions, on_delete, *, show_details=True):
+    def add_cleanup_actions(self, suggestions, on_delete, *, show_details=True, track_explanations=False):
         def open_review(target):
             try:
                 self.window._open_settings(target)
@@ -983,6 +1031,11 @@ class Chat(QWidget):
             if show_details:
                 self.write("SAGE", f"{number}. {format_bytes(suggestion.allocated)}  {suggestion.path}\n"
                            f"{suggestion.title}. {suggestion.reason}")
+                if track_explanations:
+                    cursor = QTextCursor(self.transcript.document())
+                    cursor.movePosition(QTextCursor.MoveOperation.End)
+                    cursor.setKeepPositionOnInsert(True)
+                    self._cleanup_explanation_positions[suggestion.path] = cursor
             if suggestion.action.startswith("uninstall:"):
                 link = settings_links("Installed apps")[0]
                 label = link["label"]
@@ -1001,7 +1054,15 @@ class Chat(QWidget):
                 label = f"{number}. {label}"
             self._insert_action(label, callback, path=suggestion.path)
 
+    def show_cleanup_explanation(self, path, text):
+        cursor = self._cleanup_explanation_positions.pop(path, None)
+        if cursor is not None:
+            cursor.clearSelection()
+            cursor.insertBlock()
+            cursor.insertText(text, QTextCharFormat())
+
     def clear_scan_actions(self):
+        self._cleanup_explanation_positions.clear()
         self._invalidate_chat_actions()
         self.set_reply_context(None, [])
 
@@ -1398,6 +1459,7 @@ class QtApplication(QWidget, SageController):
             'QFrame#chatSurface { background: palette(base); border: 1px solid palette(mid); border-radius: 9px; }'
             'QWidget#chatHeader { border-bottom: 1px solid palette(mid); }'
             'QTextBrowser#chatTranscript { border: 0; background: palette(base); }'
+            'QFrame#driveFacts { background: palette(alternate-base); border: 1px solid palette(mid); border-radius: 6px; }'
             'QWidget#chatFooter { background: palette(window); border-top: 1px solid palette(mid); }'
             'QTextEdit#chatComposer { padding: 4px 6px; border-radius: 6px; }'
             'QTextEdit#chatComposer:focus { border-color: palette(highlight); }'

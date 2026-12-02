@@ -58,8 +58,8 @@ def application_review_lines(apps):
 REMOVAL_PAGE_SIZE = 10
 
 
-def removal_options(apps, cleanup, reviewed=(), *, protected_paths=(), reviewed_items=()):
-    """Rank supported cleanup and uninstall options together by scan allocation."""
+def removal_options(apps, cleanup, reviewed=(), *, protected_paths=(), reviewed_items=(), include_review=False):
+    """Rank eligible entries together by scan allocation."""
     rows = [dict(app) for app in apps if app.get('action', 'review_for_uninstall') == 'review_for_uninstall']
     rows.extend({'path': item.path, 'name': item.title, 'space': format_bytes(item.allocated),
                  'allocated': item.allocated, 'cleanup_reason': item.reason} for item in cleanup)
@@ -73,11 +73,27 @@ def removal_options(apps, cleanup, reviewed=(), *, protected_paths=(), reviewed_
         row.update(space=item['size'], allocated=item['allocated'], review_purpose=purpose,
                    review_impact=impact, review_route=item['removal_route'])
     for item in reviewed_items:
+        if item.get('software_services') and item['verdict'] == 'Removable with conditions' and item['removal_route']:
+            key = ntpath.normcase(ntpath.normpath(item['path']))
+            row = unique.setdefault(key, {'path': item['path'], 'name': ntpath.basename(item['path'])})
+            purpose, impact = recommendation_explanation(item)
+            row.update(space=item['size'], allocated=item['allocated'], review_purpose=purpose,
+                       review_impact=impact, review_route=item['removal_route'])
         row = unique.get(ntpath.normcase(ntpath.normpath(item['path'])))
         if row and row.get('action') == 'review_for_uninstall' and (
                 any(description for _, description in item.get('application_details', ())) or item.get('program_evidence')):
             row['review_purpose'], row['review_impact'] = recommendation_explanation(item)
             row['review_route'] = item['removal_route']
+    if include_review:
+        for item in reviewed_items:
+            key = ntpath.normcase(ntpath.normpath(item['path']))
+            if key in unique or key in blocked:
+                continue
+            purpose, impact = recommendation_explanation(item)
+            unique[key] = {'path': item['path'], 'name': ntpath.basename(item['path']),
+                           'space': item['size'], 'allocated': item['allocated'],
+                           'review_purpose': purpose, 'review_impact': impact,
+                           'review_route': item['removal_route'], 'review_verdict': item['verdict']}
     eligible = (row for key, row in unique.items()
                 if key not in blocked and not any(ScanEvidence.within(row['path'], path) or ScanEvidence.within(path, row['path'])
                            for path in protected_paths))
@@ -109,11 +125,12 @@ def application_removal_details(row):
     return f"{purpose}. Files opened with {row['name']} and tools that launch it may need an alternative."
 
 
-def removal_option_page(rows, offset=0, *, limit=REMOVAL_PAGE_SIZE):
+def removal_option_page(rows, offset=0, *, limit=REMOVAL_PAGE_SIZE, unified=False):
     page = rows[offset:] if limit is None else rows[offset:offset + limit]
     if not page:
         return []
-    lines = [f'**Removal options by disk space ({offset + 1}–{offset + len(page)} of {len(rows)})**']
+    heading = 'Cleanup review' if unified else 'Removal options'
+    lines = [f'**{heading} by disk space ({offset + 1}–{offset + len(page)} of {len(rows)})**']
     for index, row in enumerate(page, offset + 1):
         reason = row.get('review_impact') or row.get('cleanup_reason')
         if reason is None:
@@ -127,20 +144,17 @@ def removal_option_page(rows, offset=0, *, limit=REMOVAL_PAGE_SIZE):
             size = 'size unavailable'
         purpose = row.get('review_purpose') or ''
         route = row.get('review_route') or ''
-        details = ' '.join(part for part in (purpose, reason, route) if part)
+        details = ' '.join(part for part in (
+            row.get('review_explanation') or ' '.join(part for part in (purpose, reason) if part),
+            route or (row.get('method') if row.get('review_explanation') else ''),
+        ) if part)
         if limit is None:
             verdict = 'Review uninstall' if row.get('action') == 'review_for_uninstall' else 'Cleanup with conditions'
-            explanation = [f"**`{row['path']}` ({size})**", f"**Verdict:** {verdict}"]
-            if purpose:
-                explanation.append(f'**Purpose:** {purpose}')
-            else:
-                explanation.append(f"**Item:** {row['name']}")
-            explanation.append(f'**Impact:** {reason}')
-            if route:
-                explanation.append(f'**Action:** {route}')
-            lines.append('\n'.join(explanation))
+            lines.append(f"**`{row['path']}` ({size})** · {verdict}\n\n{details}")
         else:
-            lines.append(f"{index}. **{row['name']}** · `{row['path']}` ({size}). {details}")
+            verdict = row.get('review_verdict')
+            prefix = f'**{verdict}.** ' if verdict else ''
+            lines.append(f"{index}. **{row['name']}** · `{row['path']}` ({size}). {prefix}{details}")
     return lines
 
 
@@ -426,13 +440,17 @@ class ToolRegistry:
         if families:
             filters['file_types'] = families
         type_preview = bool(families or explicit_types)
-        terms = tuple(dict.fromkeys(word for word in words if len(word)>2 and word not in ScanEvidence._IGNORED))[:8]
+        type_words = {word for family in families for word in (family, family.rstrip('s'))}
+        terms = tuple(dict.fromkeys(word for word in words if len(word)>2
+                                    and word not in ScanEvidence._IGNORED and word not in type_words))[:8]
+        if reference and type_preview:
+            terms = ()
         if not terms and not type_preview:
             return {'error':'Give a filename, file type, or a few words from the file name to search this scan.'}
         page_size = filters.get('limit',8)
         offset = filters.get('offset',0)
         filters.update(limit=min(20,max(16,offset+page_size)), offset=0)
-        page = self._call('search_files',filters, preview_terms=() if type_preview else terms,
+        page = self._call('search_files', filters, preview_terms=terms,
                           use_retained_scan=True, exclude_preview_path=reference)
         candidates = page.get('items',[])
         end = offset+page_size
@@ -447,13 +465,13 @@ class ToolRegistry:
                         'next_offset':end if end<len(ranked) else None,'preview_kind':'ranked shortlist',
                         'coverage':'Local similarity ranked '+str(len(ranked))+' candidates from verified names, paths and filters. '
                                    'Matches outside this shortlist may be missing.'}
-        label = 'file type' if type_preview else 'filename'
+        label = 'name or folder' if terms else 'file type'
         for row in candidates:
             row['match_sources'] = [label]
         end = offset+page_size
         coverage = ((waiting + ' ') if waiting else '') + (
             ' These files match the selected file types. Their relevance to your specific task is unverified.'
-            if type_preview else ' These files match words in their names. Their contents and relevance are unverified.')
+            if not terms else ' These files match words in their names or folders. Their contents and relevance are unverified.')
         coverage = coverage.strip()
         if page.get('total_matches',0) > len(candidates):
             coverage += ' This preview shows up to '+str(len(candidates))+' of '+str(page['total_matches'])+' scan matches.'
@@ -726,8 +744,6 @@ class ToolRegistry:
                         folded_name = record.name.casefold()
                         if query and query not in folded_name:
                             continue
-                        if preview_terms and not all(term in folded_name for term in preview_terms):
-                            continue
                     modified = record.modified or 0
                     if (by_date and modified <= 0) or (before and not 0 < modified < before) or (after and modified < after):
                         continue
@@ -747,6 +763,13 @@ class ToolRegistry:
                     if changes and changes.is_removed(path):
                         continue
                     folded = path.casefold()
+                    relevance = 0
+                    if preview_terms:
+                        relative = folded[len(prefix):]
+                        relevance = sum(2 if term in record.name.casefold() else int(term in relative)
+                                        for term in preview_terms)
+                        if not relevance:
+                            continue
                     if order == 'name':
                         key = (record.name.casefold(), folded, path)
                     elif by_date:
@@ -756,7 +779,7 @@ class ToolRegistry:
                         key = (size is None, value if order == 'smallest' else -value, folded, path)
                     total += 1
                     unknown += size is None
-                    yield key, record
+                    yield (-relevance, *key) if preview_terms else key, record
 
             ranked = heapq.nsmallest(offset+limit, candidates(), key=lambda row: row[0])
             items = []
@@ -889,15 +912,15 @@ class ToolRegistry:
         raise ValueError(f"Unsupported tool: {name}")
 
     def deletion_contents_review(self, scope, *, offset=0, limit=24, include_ranked=False, store=None,
-                                 exclude_kept=False):
+                                 exclude_kept=False, all_entries=False):
         from .deletion_review import review_contents
         from .sensitive_store import SensitiveStore
         return review_contents(self.evidence, scope, self._removal_assessment,
                                store=store if store is not None else SensitiveStore(),
                                changes=self.scan_changes, offset=offset, limit=limit,
-                               include_ranked=include_ranked, exclude_kept=exclude_kept)
+                               include_ranked=include_ranked, exclude_kept=exclude_kept, all_entries=all_entries)
 
-    def _cleanup_candidates(self, scope, limit, *, full_apps=False):
+    def _cleanup_candidates(self, scope, limit, *, full_apps=False, unified=False):
         items = self.cleanup_suggestions(scope, limit)
         root = self.evidence.result.volume.drive + '\\'
         apps = (self._optional_applications(scope, None if full_apps else limit, include_protected=full_apps)
@@ -907,7 +930,7 @@ class ToolRegistry:
                           for item in items if self.evidence.within(item.path, scope)],
                 'read_only': True, 'optional_applications': apps,
                 'application_coverage': 'Apps without a verified install folder may be missing.',
-                'contents_review': self.deletion_contents_review(scope, include_ranked=full_apps)}
+                'contents_review': self.deletion_contents_review(scope, include_ranked=full_apps, all_entries=unified)}
 
     def drive_assessment(self):
         """Snapshot existing read-only evidence; no scan, action or AI call."""
@@ -918,7 +941,8 @@ class ToolRegistry:
         overview=self.call('drive_overview',{})
         capacity=self.call('report_fact',{'field':'drive_capacity','final':False})
         item=self.call('inspect_path',{'path':root})
-        cleanup=self._cleanup_candidates(root, 8, full_apps=True)
+        unified = windows_system_path(root, include_ancestors=True)
+        cleanup=self._cleanup_candidates(root, 8, full_apps=True, unified=unified)
         lines=[f'**Verified findings for `{root}`**',capacity.get('answer') or capacity.get('error','Capacity unavailable.')]
         lines.append(f"Retained scan: {overview['files']:,} files and {overview['folders']:,} folders.")
         if overview.get('allocated_bytes') is not None:
@@ -935,13 +959,16 @@ class ToolRegistry:
         apps = cleanup['optional_applications']
         contents = cleanup['contents_review']
         options = removal_options(apps, self.cleanup_suggestions(root, limit=None), contents.pop('ranked_cleanup', []),
-                                  protected_paths=contents.pop('ranked_protected_paths', []), reviewed_items=contents['items'])
-        contents.update(removal_options=options, removal_offset=0, separate_listing=True)
-        lines.extend(removal_option_page(options))
+                                  protected_paths=contents.pop('ranked_protected_paths', []),
+                                  reviewed_items=contents['items'], include_review=unified)
+        contents.update(removal_options=options, removal_offset=0, separate_listing=True, unified=unified)
+        lines.extend(removal_option_page(options, unified=unified))
         if not options:
             lines.append('No removal options were identified in this scan.')
         else:
-            lines.append('Sizes show measured disk use. Some options overlap, and the space you can free depends on what you remove.')
+            if unified:
+                lines.append('Needs review means SAGE found no verified removal method for that entry.')
+            lines.append('Sizes show measured disk use. Some entries overlap, and the space you can free depends on what you remove.')
         protected = [row for row in apps if row.get('action') == 'review_dependency']
         contents['protected_apps'] = protected
         if not windows_system_path(root, include_ancestors=True):
@@ -1068,6 +1095,7 @@ class ToolRegistry:
             if personal_storage_path(path, personal):
                 continue
             protected_name = (driver_related(path, app['name'], app.get('description'), vendor_hints=False)
+                              or ('installer2' in ntpath.normcase(path).split('\\') and driver_related(path))
                               or shared_component(path, app['name']))
             if protected_name and not include_protected:
                 continue

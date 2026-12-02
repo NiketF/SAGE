@@ -55,7 +55,7 @@ The right-click menu includes **Ask SAGE**, Open, Show in Explorer, Properties, 
 
 ### 03 — Ask SAGE
 
-Type a question in the assistant pane, use **Ask SAGE** on a specific item, or hold Shift in the composer to bring up path suggestions.
+Type a question in the assistant pane, use **Ask SAGE** on a specific item, or press Alt in the composer to mention a file or folder.
 
 > Which folders use the most space on this drive?
 >
