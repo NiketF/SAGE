@@ -13,7 +13,9 @@ from contextlib import closing
 from pathlib import Path
 
 from .known_folders import describe
-from .cleanup import contains_credentials, contains_software_payload, credential_path
+from .cleanup import (
+    contains_credentials, contains_software_payload, credential_path, direct_cache_allowed, verified_cache_records,
+)
 from .driver_protection import contains_driver_files, driver_related
 from ..platform.windows.delete_access import (
     personal_folders, personal_storage_path, recycle_bin_path, registered_service_images, windows_system_path,
@@ -33,10 +35,12 @@ def deletion_item_text(row, number=None):
     path = f"`{row['path']}`"
     verdict = row['verdict']
     route = row.get('review_route')
+    if row.get('direct_cleanup'):
+        return f'{prefix}**{path} ({size})**\n\nYou can permanently clear the cache contents.'
     if verdict == 'Keep':
         decision = 'You should not delete this item.'
     elif verdict == 'Removable with conditions' and route:
-        if row.get('action') == 'review_for_uninstall' or 'uninstall' in route.casefold():
+        if row.get('app_review') or row.get('action') == 'review_for_uninstall' or 'uninstall' in route.casefold():
             decision = 'You can uninstall this app through its supported removal method.'
         else:
             decision = 'Keep the folder itself. You can remove eligible contents through the supported cleanup method.' if row.get('contents_only') else (
@@ -45,7 +49,8 @@ def deletion_item_text(row, number=None):
         decision = 'Review this item before deleting it. SAGE could not verify a removal method.'
     impact = row.get('review_explanation') or row.get('review_impact') or row.get('cleanup_reason')
     purpose = row.get('review_purpose') if verdict == 'Keep' and not row.get('review_explanation') else None
-    return ' '.join(part for part in (f'{prefix}**{path} ({size})**\n\n{decision}', purpose, impact, route) if part)
+    heading = f"**{row['name']}** · {path} ({size})" if row.get('app_review') else f'**{path} ({size})**'
+    return ' '.join(part for part in (f'{prefix}{heading}\n\n{decision}', purpose, impact, route) if part)
 _PROJECT_MARKERS = {
     'pyproject.toml': ('Python project', 'Python tools use this file for project settings and build configuration.'),
     'requirements.txt': ('Python dependency setup', 'This file usually lists the packages a Python environment needs.'),
@@ -301,14 +306,14 @@ def review_service_snapshot(evidence):
     """Reuse readable Windows registrations while assessing and paging one scan."""
     snapshot = getattr(evidence, '_review_services', None)
     if snapshot is None or snapshot[0] <= monotonic():
-        snapshot = (monotonic() + 30, registered_service_images())
+        snapshot = (monotonic() + 30, registered_service_images(with_types=True))
         evidence._review_services = snapshot
     return snapshot[1]
 
 
 def review_contents(evidence, scope, policy_for, *, store=None, apps=None, services=None,
                     offset=0, limit=PAGE_SIZE, changes=None, include_ranked=False, exclude_kept=False,
-                    all_entries=False):
+                    all_entries=False, cleanup_candidates=()):
     """Review target and direct children; descendants remain separate review scopes.
 
     All direct entries, including hard links and small files, are reachable by
@@ -356,10 +361,13 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
     unverified_catalog = len(relevant_catalog) - len(catalog)
     applications = apps if apps is not None else evidence._installed_applications(full=True)
     registrations, services_complete = services if services is not None else review_service_snapshot(evidence)
+    service_types = {(image, name): types[0] for image, name, *types in registrations if types}
     within = evidence.within
     secondary = not windows_system_path(evidence.result.volume.drive + '\\', include_ancestors=True)
     verified_apps = [app for app in applications if app.get('location_verified') and app.get('location')]
     personal = personal_folders()
+    cleanup_by_path = {ntpath.normcase(ntpath.normpath(candidate.path)): candidate
+                       for candidate in cleanup_candidates}
     service_versions = {}
 
     def executable_metadata(image):
@@ -410,7 +418,7 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
         owners = sorted([app for app in verified_apps if within(path, app['location'])],
                         key=lambda app: len(app['location']), reverse=True)
         managed = any(app.get('system_component') or app.get('no_remove') or app.get('child_or_update') for app in owners)
-        dependencies = [(image, name) for image, name in registrations
+        dependencies = [(image, name) for image, name, *_ in registrations
                         if within(image, path) or ntpath.normcase(image) == ntpath.normcase(path)]
         policy = policy_for(path)
         role, impact = _role(evidence, entry)
@@ -423,7 +431,8 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
                   or ('installer2' in parts and driver_related(path)))
         application_area = policy['category'] == 'application_removal_review'
         if application_area or exact_apps:
-            driver = driver or any(driver_related(image, name, vendor_hints=False) for image, name in dependencies)
+            driver = driver or any((service_types.get((image, name)) or 0) & 0x0b
+                                   or driver_related(image, name, vendor_hints=False) for image, name in dependencies)
         package_area = parts[:2] == ['program files', 'windowsapps']
         shared_runtime = shared_component(path, *(owner['name'] for owner in owners))
         sensitive_windows = (
@@ -437,10 +446,12 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
             driver = contains_driver_files(evidence.result, entry['frn'], vendor_hints=False)
         route = None
         contents_only = False
+        app_review = False
         verdict = 'Needs review'
         synced = any(part == 'onedrive' or part.startswith('onedrive - ') for part in parts)
         personal_data = personal_storage_path(path, personal)
         cleanup = None if entry.get('is_reparse_point') or personal_data else _supported_cleanup(evidence, entry, parts)
+        candidate = cleanup_by_path.get(path_key)
         software_on_secondary = secondary and bool(
             owners or nested_apps or dependencies
             or ((cleanup or entry['kind'] == 'file') and contains_software_payload(evidence.result, entry['frn']))
@@ -488,6 +499,7 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
             impact = 'Deleting the folder directly can break that software and leave the service registered.'
             if optional_service_app:
                 verdict = 'Removable with conditions'
+                app_review = True
                 route = 'If you no longer need this software, uninstall it through Windows Installed apps.'
             else:
                 impact += ' If you no longer need it, check the owning software’s removal instructions. An uninstall route for this folder is unverified.'
@@ -502,6 +514,7 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
             app = exact_apps[0]
             if len(owners) == 1 and not nested_apps and app.get('uninstall_available') and app.get('uninstall_string'):
                 verdict = 'Removable with conditions'
+                app_review = True
                 route = 'Uninstall it through Windows Installed apps or its registered uninstaller. Keep the folder intact until then.'
                 if not services_complete:
                     route += ' Some service records were unavailable. Check dependencies before uninstalling.'
@@ -509,6 +522,20 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
             verdict = 'Keep'
         elif '.git' in parts:
             verdict = 'Keep'
+        direct_cleanup = None
+        cleanup_reason = None
+        if (candidate and direct_cache_allowed(candidate) and not (protected or synced or personal_data or dependencies
+                or nested_apps or software_on_secondary or any(within(path, row['path']) for row in catalog
+                    if policy_for(row['path'])['category'] != 'container_review_children'))
+                and services_complete and evidence.result.sizes_complete and not entry.get('is_reparse_point')
+                and verified_cache_records(evidence.result, entry['frn'])):
+            verdict = 'Removable with conditions'
+            contents_only = True
+            route = 'Clear only the cache contents.'
+            direct_cleanup = candidate
+        elif candidate and not (verdict == 'Keep' or personal_data or owners or synced or dependencies
+                               or nested_apps or entry.get('is_reparse_point')) and not route:
+            cleanup_reason = candidate.reason
         if personal_data and verdict != 'Keep':
             impact += ' Personal storage is excluded from cleanup.'
         if recycle:
@@ -612,8 +639,9 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
                    and not any(description for _, description in app_details) else None)
         return {'path': path, 'kind': entry['kind'], 'size': entry.get('allocated_display', 'pending'),
                 'allocated': entry.get('allocated_bytes'),
+                'app_review': app_review,
                 'status': status, 'verdict': verdict, 'removal_route': route, 'contents_only': contents_only,
-                'role': purpose or role, 'purpose': purpose, 'impact': impact,
+                'role': purpose or role, 'purpose': purpose, 'impact': impact, 'cleanup_reason': cleanup_reason,
                 'driver_related': driver, 'sensitive_descendants': len(nested), 'service_dependencies': len(dependencies),
                 'software_review': bool(software_products), 'personal_data': personal_data,
                 'software_services': software_services[:3],
@@ -621,7 +649,7 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
                 'application_details': app_details,
                 'program_evidence': program,
                 'installed_owner': {'name': owners[0]['name'], 'path': owners[0]['location']} if owners else None,
-                'read_only': True}
+                'read_only': True, 'direct_cleanup': bool(direct_cleanup)}
 
     ancestor_rows = [row for row in catalog if within(item['path'], row['path']) and ntpath.normcase(item['path']) != ntpath.normcase(row['path'])]
     # Also explain native parent context without treating it as a child verdict.
@@ -693,20 +721,33 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
         else:
             all_protected = True
     ranked = []
-    if include_ranked and not all_protected:
-        for frn, path in _cleanup_route_locations(evidence):
-            if (not within(path, item['path']) or (changes and changes.affected(path))
-                    or any(within(path, row['path']) for row in catalog)):
+    if include_ranked:
+        candidate_paths = [path for _, path in _cleanup_route_locations(evidence)]
+        candidate_paths.extend(app['location'] for app in verified_apps)
+        candidate_paths.extend(candidate.path for candidate in cleanup_candidates)
+        possible = {ntpath.normcase(ntpath.normpath(path)): path for path in candidate_paths}
+        reviewed_by_path = {ntpath.normcase(row['path']): row for row in rows}
+        for key, path in possible.items():
+            if (not within(path, item['path']) or key == ntpath.normcase(item['path'])
+                    or (changes and changes.affected(path)) or not retained(path, skip_links=True)
+                    or any(within(row['path'], path) or (within(path, row['path'])
+                        and policy_for(row['path'])['category'] != 'container_review_children') for row in catalog)):
                 continue
-            entry = item if frn == item['frn'] else evidence._entry(records[frn])
-            parts = [part for part in ntpath.splitdrive(ntpath.normcase(path))[1].split('\\') if part]
-            if _supported_cleanup(evidence, entry, parts):
+            reviewed = reviewed_by_path.get(key)
+            if reviewed is None:
+                entry = evidence.inspect(path)
+                if 'error' in entry:
+                    continue
                 reviewed = explain(entry)
-                if reviewed['verdict'] == 'Removable with conditions' and reviewed['removal_route']:
-                    ranked.append({**reviewed, 'allocated': entry.get('allocated_bytes')})
+            if (reviewed['verdict'] == 'Removable with conditions' and reviewed['removal_route']
+                    or key in cleanup_by_path and reviewed['verdict'] == 'Needs review'):
+                ranked.append(reviewed)
+        if ranked:
+            all_protected = False
     return {'scope': item['path'], 'target': target, 'ancestors': ancestors, 'items': rows,
             'ranked_cleanup': ranked,
-            **({'ranked_protected_paths': [row['path'] for row in catalog]} if include_ranked else {}),
+            **({'ranked_protected_paths': [row['path'] for row in catalog
+                  if policy_for(row['path'])['category'] != 'container_review_children']} if include_ranked else {}),
             'offset': offset, 'next_offset': next_offset, 'direct_count': len(children),
             'all_entries': all_entries,
             'all_protected': all_protected,
@@ -836,6 +877,8 @@ def _entry_review_text(row):
 
 def recommendation_explanation(row):
     """Explain the observed product or service while preserving the policy verdict."""
+    if row.get('cleanup_reason'):
+        return row['role'], row['cleanup_reason']
     if row['verdict'] == 'Keep' or row.get('purpose') or row.get('contents_only'):
         return row['role'], row['impact']
     services = row.get('software_services', ())

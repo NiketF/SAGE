@@ -71,7 +71,15 @@ def removal_options(apps, cleanup, reviewed=(), *, protected_paths=(), reviewed_
         row = unique.setdefault(key, {'path': item['path'], 'name': ntpath.basename(item['path'])})
         purpose, impact = recommendation_explanation(item)
         row.update(space=item['size'], allocated=item['allocated'], review_purpose=purpose,
-                   review_impact=impact, review_route=item['removal_route'])
+                   review_impact=impact, review_route=item['removal_route'], direct_cleanup=item.get('direct_cleanup', False),
+                   contents_only=item.get('contents_only', False), app_review=item.get('app_review', False))
+        if owner := item.get('installed_owner'):
+            row['name'] = owner['name']
+        if item.get('app_review'):
+            row['action'] = 'review_for_uninstall'
+            if item.get('contents_examples') and not any(text for _, text in item.get('application_details', ())):
+                files = ', '.join(f'`{name}`' for name in item['contents_examples'])
+                row['review_purpose'] = f'Contains program files such as {files}.'
     for item in reviewed_items:
         if item.get('software_services') and item['verdict'] == 'Removable with conditions' and item['removal_route']:
             key = ntpath.normcase(ntpath.normpath(item['path']))
@@ -234,8 +242,9 @@ class ToolRegistry:
             return []
         registrations, _ = review_service_snapshot(self.evidence)
         catalog, _ = catalog_snapshot(SensitiveStore())
-        blocked = {path for path, _ in registrations if self.evidence.within(path, root)}
-        blocked.update(row['path'] for row in catalog if self.evidence.within(row['path'], root))
+        blocked = {path for path, *_ in registrations if self.evidence.within(path, root)}
+        blocked.update(row['path'] for row in catalog if self.evidence.within(row['path'], root)
+                       and self._removal_assessment(row['path'])['category'] != 'container_review_children')
         if not windows_system_path(root, include_ancestors=True):
             blocked.update(app['location'] for app in self.evidence._installed_applications(full=True)
                            if app.get('location') and self.evidence.within(app['location'], root))
@@ -918,7 +927,8 @@ class ToolRegistry:
         return review_contents(self.evidence, scope, self._removal_assessment,
                                store=store if store is not None else SensitiveStore(),
                                changes=self.scan_changes, offset=offset, limit=limit,
-                               include_ranked=include_ranked, exclude_kept=exclude_kept, all_entries=all_entries)
+                               include_ranked=include_ranked, exclude_kept=exclude_kept, all_entries=all_entries,
+                               cleanup_candidates=self.cleanup_suggestions(scope, limit=None) if include_ranked else ())
 
     def _cleanup_candidates(self, scope, limit, *, full_apps=False, unified=False):
         items = self.cleanup_suggestions(scope, limit)
@@ -958,7 +968,7 @@ class ToolRegistry:
                 lines.append(f"{number}. `{path}` ({row.get('allocated_display', 'size unavailable')}){purpose}")
         apps = cleanup['optional_applications']
         contents = cleanup['contents_review']
-        options = removal_options(apps, self.cleanup_suggestions(root, limit=None), contents.pop('ranked_cleanup', []),
+        options = removal_options((), (), contents.pop('ranked_cleanup', []),
                                   protected_paths=contents.pop('ranked_protected_paths', []),
                                   reviewed_items=contents['items'], include_review=unified)
         contents.update(removal_options=options, removal_offset=0, separate_listing=True, unified=unified)

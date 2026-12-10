@@ -100,7 +100,7 @@ class QtRuntimeTests(unittest.TestCase):
         delete = Mock()
         suggestions = [
             CleanupSuggestion(r'C:\App\Cache', 'Cache', 'May be rebuilt', 42, True),
-            CleanupSuggestion(r'C:\App', 'Editor', 'Registered app', 42, False, 'uninstall:sample'),
+            CleanupSuggestion(r'C:\App', 'Editor', 'Registered app', 42, False, 'review_app'),
         ]
         Chat.add_cleanup_actions(panel, suggestions, delete)
         actions = panel._insert_action.call_args_list

@@ -8,6 +8,8 @@ button.
 from __future__ import annotations
 
 import re
+import os
+import stat
 from dataclasses import dataclass
 
 from ..models import ScanResult
@@ -21,7 +23,7 @@ MAX_SUGGESTIONS = 12
 _USER = r"users\\[^\\]+\\"
 _DIRECT_BROWSER_CACHE = re.compile(
     _USER + r"appdata\\local\\(?:(?:google\\chrome|microsoft\\edge)\\user data\\[^\\]+\\"
-    r"(?:cache|code cache|gpucache|service worker\\cachestorage)|"
+    r"(?:cache|code cache|gpucache)|"
     r"mozilla\\firefox\\profiles\\[^\\]+\\cache2)"
 )
 
@@ -179,6 +181,57 @@ def contains_software_payload(result: ScanResult, frn: int) -> bool:
 
 def contains_credentials(result: ScanResult, frn: int) -> bool:
     return any(credential_path(record.name) for record in _scope_records(result, frn))
+
+
+def verified_cache_records(result: ScanResult, frn: int) -> dict[str, int] | None:
+    """Require an intact, measured tree before offering recursive cache clearing."""
+    pending = [frn]
+    seen = set()
+    paths = {}
+    while pending:
+        current = pending.pop()
+        record = result.records.get(current)
+        if (record is None or current in seen or current in result.unresolved_frns
+                or record.attributes & 0x400 or record.link_count > 1
+                or not record.is_directory and (not record.size_ready or record.size_error)):
+            return None
+        path = result.path_for(current)
+        if path is None:
+            return None
+        paths[ntpath.normcase(path)] = current
+        seen.add(current)
+        if record.is_directory:
+            pending.extend(result.children.get(current, ()))
+    if (contains_credentials(result, frn) or contains_software_payload(result, frn)
+            or contains_driver_files(result, frn)):
+        return None
+    return paths
+
+
+def check_live_cache(result: ScanResult, suggestion: CleanupSuggestion) -> dict[str, int]:
+    """Refuse cache cleanup if any current item has a different scan identity."""
+    from .retrieval import ScanEvidence
+
+    entry = ScanEvidence(result).inspect(suggestion.path)
+    expected = verified_cache_records(result, entry['frn']) if 'frn' in entry else None
+    if not expected or not direct_cache_allowed(suggestion):
+        raise PermissionError('This cache could not be verified. Refresh the scan.')
+    pending = [suggestion.path]
+    verified = {}
+    while pending:
+        path = pending.pop()
+        info = os.lstat(path)
+        directory = stat.S_ISDIR(info.st_mode)
+        if (getattr(info, 'st_file_attributes', 0) & 0x400 or stat.S_ISLNK(info.st_mode)
+                or not directory and info.st_nlink != 1
+                or expected.get(ntpath.normcase(path), -1) & ((1 << 64) - 1) != info.st_ino):
+            raise PermissionError('The cache contents changed after the scan. Refresh before clearing it.')
+        if path != suggestion.path:
+            verified[path] = info.st_ino
+        if directory:
+            with os.scandir(path) as entries:
+                pending.extend(child.path for child in entries)
+    return verified
 
 
 def find_cleanup_suggestions(

@@ -97,7 +97,7 @@ def registered_dependencies(path: str) -> tuple[list[str], bool]:
                    if image == target or image.startswith(target.rstrip("\\") + "\\")}), complete
 
 
-def registered_service_images() -> tuple[list[tuple[str, str]], bool]:
+def registered_service_images(*, with_types=False):
     """Read service and driver paths once for a folder inventory."""
     if os.name != "nt":
         return [], False
@@ -115,6 +115,12 @@ def registered_service_images() -> tuple[list[tuple[str, str]], bool]:
                 try:
                     with winreg.OpenKey(services, name) as service:
                         images = []
+                        service_type = None
+                        if with_types:
+                            try:
+                                service_type = winreg.QueryValueEx(service, 'Type')[0]
+                            except OSError:
+                                complete = False
                         try:
                             images.append(winreg.QueryValueEx(service, "ImagePath")[0])
                         except FileNotFoundError:
@@ -143,7 +149,7 @@ def registered_service_images() -> tuple[list[tuple[str, str]], bool]:
                     elif image.lower().startswith("system32\\"):
                         image = ntpath.join(windows, image)
                     image = ntpath.normcase(ntpath.normpath(image))
-                    matches.append((image, name))
+                    matches.append((image, name, service_type) if with_types else (image, name))
     except OSError:
         complete = False
     return matches, complete

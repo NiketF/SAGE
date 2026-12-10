@@ -143,7 +143,7 @@ def _cleanup_path(path: str, contents_only: bool):
             kernel.CloseHandle(handle)
 
 
-def delete_permanently(path: str, contents_only: bool = False, rejected: list | None = None) -> int:
+def delete_permanently(path: str, contents_only: bool = False, rejected: list | None = None, *, validate=None) -> int:
     """Validate and hold the target's directory path before permanent cleanup."""
     absolute = os.path.abspath(path)
     if not os.path.isabs(path) or '\0' in path or not os.path.splitdrive(absolute)[1].strip('\\/'):
@@ -151,7 +151,36 @@ def delete_permanently(path: str, contents_only: bool = False, rejected: list | 
     if windows_system_path(absolute, include_ancestors=True) or recycle_bin_path(absolute):
         raise PermissionError("Use the Windows cleanup action for this location.")
     with _cleanup_path(absolute, contents_only):
+        if validate is not None:
+            if not contents_only:
+                raise ValueError('Verified cache cleanup requires a contents-only action.')
+            return _delete_verified_contents(validate(), rejected)
         return _delete_permanently(absolute, contents_only, rejected)
+
+
+def _delete_verified_contents(verified: dict[str, int], rejected: list | None) -> int:
+    """Remove only inspected entries. A newly added child keeps its directory in place."""
+    failures = 0
+    for path in sorted(verified, key=lambda entry: entry.count(os.sep), reverse=True):
+        try:
+            with _cleanup_path(path, contents_only=False):
+                info = os.lstat(path)
+                if (info.st_ino != verified[path] or stat.S_ISLNK(info.st_mode)
+                        or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    raise PermissionError('This cache entry changed after verification.')
+                if stat.S_ISDIR(info.st_mode):
+                    os.rmdir(path)
+                elif info.st_nlink == 1:
+                    os.unlink(path)
+                else:
+                    raise PermissionError('This cache entry shares storage with another path.')
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            failures += 1
+            if rejected is not None:
+                rejected.append((path, getattr(exc, 'winerror', None)))
+    return failures
 
 
 def _delete_permanently(path: str, contents_only: bool = False, rejected: list | None = None) -> int:

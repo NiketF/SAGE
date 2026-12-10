@@ -1036,7 +1036,7 @@ class Chat(QWidget):
                     cursor.movePosition(QTextCursor.MoveOperation.End)
                     cursor.setKeepPositionOnInsert(True)
                     self._cleanup_explanation_positions[suggestion.path] = cursor
-            if suggestion.action.startswith("uninstall:"):
+            if suggestion.action == 'review_app' or suggestion.action.startswith("uninstall:"):
                 link = settings_links("Installed apps")[0]
                 label = link["label"]
                 callback = lambda target=link["target"]: open_review(target)

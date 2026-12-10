@@ -18,7 +18,7 @@ from ..models import ScanResult, VolumeInfo
 from ..platform.windows.drives import get_disk_space, list_ntfs_volumes
 from ..platform.windows.file_operations import delete_permanently, empty_recycle_bin, shell_file_operation, show_properties
 from ..services.scan_changes import observe_paths, ScanChanges
-from ..services.cleanup import CleanupSuggestion, cleanup_report, direct_cache_allowed
+from ..services.cleanup import CleanupSuggestion, check_live_cache, cleanup_report, direct_cache_allowed
 from ..services.evidence import EvidenceAssistant, format_bytes
 from ..services.local_ai import OllamaClient
 from ..services.conversation import DriveAssistant as ConversationAssistant
@@ -976,43 +976,21 @@ class SageController:
 
     def _delete_suggestion(self, suggestion: CleanupSuggestion) -> None:
         result = self._result
+        conversation = self._conversation
         if result is None or self._file_operation_running:
             return
         if self.tree_panel.changes.affected(suggestion.path):
             self._messages.showinfo(APP_NAME, "This cleanup item has changed. Refresh before using this old suggestion.")
             return
-        if suggestion.action == "delete_allowed":
-            current = self._conversation.confirm_removable(suggestion.path)
-            if current is None:
-                self._messages.showinfo(
-                    APP_NAME,
-                    "This item is no longer eligible for direct removal. Refresh the cleanup list for the current guidance.",
-                )
-                return
-            suggestion = current
-        elif suggestion.action.startswith("uninstall:"):
-            current=self._conversation.uninstall_suggestions([suggestion.path])
-            if not any(item.path==suggestion.path and item.action==suggestion.action for item in current):
-                self._messages.showinfo(APP_NAME,"This uninstall suggestion could not be verified again. Ask SAGE for current application evidence.")
-                return
-            uninstaller = suggestion.action[len("uninstall:"):].strip()
-            prompt = (
-                f"Launch uninstaller for {suggestion.title}?\n\n"
-                f"Location: {suggestion.path}\n\n"
-                "Windows will launch the official uninstaller for this program."
-            )
-            if self._messages.askyesno("Uninstall Application", prompt, parent=self):
-                try:
-                    subprocess.Popen(uninstaller, creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
-                    self.assistant_panel.write("SAGE", f"Started uninstaller for {suggestion.title}. Rescan when done to see updated space.")
-                except Exception as exc:
-                    self._messages.showerror(APP_NAME, f"Could not launch uninstaller:\n{exc}")
+        if suggestion.action == 'review_app' or suggestion.action.startswith('uninstall:'):
+            try:
+                self._open_settings('ms-settings:appsfeatures')
+            except OSError as exc:
+                self._messages.showerror(APP_NAME, f"Could not open Installed apps. {exc}")
             return
-        if suggestion.action != "delete_allowed" and not any(
-            (s.path, s.action, s.contents_only) == (suggestion.path, suggestion.action, suggestion.contents_only)
-            for s in self._conversation.cleanup_suggestions()
-        ):
-            self._messages.showinfo(APP_NAME, "That item is not in the current scan's cleanup list. Scan again for fresh suggestions.")
+        if (not direct_cache_allowed(suggestion) and
+                (suggestion.action != 'empty_recycle_bin' or suggestion not in conversation.cleanup_suggestions())):
+            self._messages.showinfo(APP_NAME, "This item has no verified cleanup action.")
             return
         size = format_bytes(suggestion.allocated)
         if suggestion.action == "empty_recycle_bin":
@@ -1027,10 +1005,16 @@ class SageController:
         rejected: list[tuple[str, int | None]] = []
 
         def operation() -> bool:
+            if self._result is not result or self._conversation is not conversation:
+                raise PermissionError('The scan changed. Refresh the cleanup list before using this action.')
             if suggestion.action == "empty_recycle_bin":
                 empty_recycle_bin(result.volume.drive)
                 return True
-            return delete_permanently(suggestion.path, suggestion.contents_only, rejected) == 0
+            current = conversation.confirm_removable(suggestion.path)
+            if current is None:
+                raise PermissionError('This cache could not be verified again. Refresh the scan.')
+            return delete_permanently(current.path, current.contents_only, rejected,
+                                      validate=lambda: check_live_cache(result, current)) == 0
 
         if self._messages.askyesno("Delete permanently", prompt, icon="warning", parent=self):
             self._run_file_operation("permanent delete", [suggestion.path], operation=operation,

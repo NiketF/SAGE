@@ -1,0 +1,25 @@
+{
+  "model_calls": 2,
+  "tool_calls": 0,
+  "model_metrics": [
+    {
+      "load_duration": 5180400,
+      "prompt_eval_duration": 8913993000,
+      "eval_duration": 3261586000,
+      "prompt_eval_count": 1650,
+      "eval_count": 12,
+      "done_reason": "stop",
+      "request_seconds": 18.593,
+      "first_output_seconds": 15.328,
+      "context_guard": "verified_tokenizer_upper_bound",
+      "context_input_bound": 2551,
+      "context_output_reserve": 96,
+      "context_profile_tokens": 4096,
+      "resident_context_reused": true
+    }
+  ],
+  "context_seconds": 18.625,
+  "status": "fallback",
+  "error": "Local Ollama is unavailable: [WinError 10054] An existing connection was forcibly closed by the remote host",
+  "total_seconds": 44.469
+}

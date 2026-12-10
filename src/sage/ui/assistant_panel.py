@@ -394,8 +394,8 @@ class AssistantPanel(ttk.Frame):
                 self.transcript.insert("end", "  ")
                 self.transcript.insert("end", suggestion.path, ("code",))
                 self.transcript.insert("end", f"\n{suggestion.title}. {suggestion.reason}\n")
-            if suggestion.action.startswith("uninstall:"):
-                label = "Uninstall app"
+            if suggestion.action == 'review_app' or suggestion.action.startswith("uninstall:"):
+                label = "Open Installed apps"
                 btn_style = "Accent.TButton"
             elif suggestion.action == "empty_recycle_bin":
                 label = "Empty Recycle Bin"

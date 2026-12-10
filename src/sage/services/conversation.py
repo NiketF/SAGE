@@ -20,10 +20,9 @@ from .retrieval import ScanEvidence
 from .tool_registry import (ToolRegistry, FACT_FIELDS, application_review_lines,
                             application_removal_details, removal_options, removal_option_page, REMOVAL_PAGE_SIZE)
 from .action_policy import policy_for
-from .cleanup import CleanupSuggestion
+from .cleanup import CleanupSuggestion, direct_cache_allowed
 from .evidence import format_bytes
 from .driver_protection import driver_related
-from .removal_inventory import confirm_removable as recheck_removable, inventory_report
 from .semantic_search import SemanticIndex
 
 @lru_cache(maxsize=1)
@@ -551,11 +550,15 @@ class DriveAssistant:
     def _removal_report(self, area, *, contents):
         from .deletion_review import review_contents, review_text
         applications = self.evidence._installed_applications(full=True)
-        folder_review = contents
+        candidate_scope = area if contents else ''
+        if not contents and direct_cache_allowed(CleanupSuggestion(area, '', '', 0)):
+            candidate_scope = ntpath.dirname(area)
+        candidates = self.tools.cleanup_suggestions(candidate_scope, limit=None) if candidate_scope else ()
         report = review_contents(self.evidence, area, self.tools._removal_assessment,
                                  store=self._sensitive_store(), apps=applications,
                                  changes=self.tools.scan_changes, include_ranked=contents, limit=REMOVAL_PAGE_SIZE,
-                                 all_entries=folder_review)
+                                 all_entries=contents, cleanup_candidates=candidates)
+        report['cleanup_actions'] = {ntpath.normcase(item.path): item for item in candidates}
         self._contents_review = (self.result, area, report)
         if 'error' in report:
             return review_text(report)
@@ -604,7 +607,7 @@ class DriveAssistant:
         return brief_review(report, contents=contents, explanation=explanation,
                             option_page=removal_option_page(options, limit=limit))
 
-    def _deletion_rows(self, report, *, contents):
+    def _deletion_rows(self, report, *, contents, include_protected=True):
         from .deletion_review import recommendation_explanation
 
         rows = {}
@@ -621,13 +624,19 @@ class DriveAssistant:
             key = ntpath.normcase(ntpath.normpath(path))
             purpose, impact = recommendation_explanation(item)
             verdict = 'Keep' if item.get('personal_data') else item['verdict']
+            if contents and verdict == 'Keep' and not include_protected:
+                continue
             row = rows.setdefault(key, {})
             row.update(path=path, name=row.get('name') or ntpath.basename(path) or path,
-                       space=item.get('size'), review_purpose=purpose, review_impact=impact,
+                       space=item.get('size'), allocated=item.get('allocated'), review_purpose=purpose, review_impact=impact,
                        review_route=None if verdict == 'Keep' else item.get('removal_route') or row.get('review_route'),
                        verdict=verdict, contents_only=item.get('contents_only', False),
+                       direct_cleanup=item.get('direct_cleanup', False), app_review=item.get('app_review', False),
                        contents_count=item.get('contents_count'), software_services=item.get('software_services', ()))
-        return list(rows.values())
+        if not contents:
+            return list(rows.values())
+        return sorted(rows.values(), key=lambda row: (row.get('verdict') == 'Keep', row.get('allocated') is None,
+                                                     -(row.get('allocated') or 0), row['path'].casefold()))
 
     def _deletion_answer(self, question, report, *, contents, offset, started, deadline, on_token, on_reset, explain_item=True):
         from .deletion_review import deletion_item_text
@@ -635,13 +644,26 @@ class DriveAssistant:
         rows = report['deletion_rows']
         page = rows[offset:offset + DELETION_PAGE_SIZE]
         if not page:
-            return 'No further items were found in this deletion review.', False
+            if contents and not offset and windows_system_path(report['scope']):
+                self.last_links.extend(settings_links('Storage settings'))
+                return 'Use Windows Storage cleanup for the contents. This scan found no eligible direct cleanup here.', False
+            return ('I found no eligible cleanup items inside this scanned folder.' if contents and not offset
+                    else 'No further items were found in this deletion review.'), False
         if contents:
             heading = f"**Deletion review for `{report['scope']}` ({offset + 1}–{offset + len(page)} of {len(rows)})**"
             self.listed = [{'number': i, 'path': row['path']} for i, row in enumerate(page, offset + 1)]
             self._numbered_results.update({item['number']: item['path'] for item in self.listed})
         else:
             heading = ''
+        self.last_suggestions = []
+        for row in page:
+            if row.get('app_review'):
+                self.last_suggestions.append(CleanupSuggestion(
+                    row['path'], row['name'], row['review_impact'], row.get('allocated') or 0, False, 'review_app'))
+            elif row.get('direct_cleanup'):
+                action = report.get('cleanup_actions', {}).get(ntpath.normcase(row['path']))
+                if action:
+                    self.last_suggestions.append(action)
         self.reply_actions = ([{'label': 'View more', 'question': 'show more deletion items'}]
                               if offset + len(page) < len(rows) else [])
         if not contents:
@@ -659,8 +681,9 @@ class DriveAssistant:
         if started_stream:
             self.last_timings.setdefault('first_display_seconds', round(time.monotonic() - started, 3))
             on_token(render())
-        if online and deadline > time.monotonic():
-            by_path = {row['path']: row for row in page}
+        explanation_rows = [row for row in page if not row.get('direct_cleanup')]
+        if online and explanation_rows and deadline > time.monotonic():
+            by_path = {row['path']: row for row in explanation_rows}
 
             def add_impact(path, prose):
                 if self._reply_cancelled.is_set():
@@ -671,7 +694,7 @@ class DriveAssistant:
                     on_token(render())
 
             if contents or page[0]['verdict'] == 'Removable with conditions':
-                self.explain_suggestions(page, question, on_explanation=add_impact,
+                self.explain_suggestions(explanation_rows, question, on_explanation=add_impact,
                                          timeout=deadline - time.monotonic(), impact_only=True, record_timings=True)
             elif explanation := self._explain_deletion(question, report, deadline):
                 add_impact(page[0]['path'], ' '.join(explanation.split()))
@@ -920,33 +943,26 @@ class DriveAssistant:
             if any(self.evidence.within(app['location'], path) for app in records):
                 return (f'**Review the apps inside this folder.** `{path}` contains installed software. '
                         f'{measured} Deleting the whole folder can stop those apps. Use Windows Installed apps.')
-            report = inventory_report(self.evidence, path, self._sensitive_store(),
-                                      changes=self.tools.scan_changes, assess_target=True, target_only=True)
-            return report.text
+            return ''
         if item.get('kind') not in {'folder', 'drive'}:
             return 'To see cleanup options inside an area, give me a scanned folder or drive.'
         system_volume = windows_system_path(self.result.volume.drive + '\\', include_ancestors=True)
-        apps = self.tools._optional_applications(path, None, applications=applications) if system_volume else []
-        cleanup = [row for row in self.tools.cleanup_suggestions(path, limit=None)
-                   if not windows_system_path(row.path, include_ancestors=True)]
         options = removal_options(
-            apps, cleanup, review.pop('ranked_cleanup', []) if review is not None else (),
+            (), (), review.pop('ranked_cleanup', []) if review is not None else (),
             protected_paths=review.pop('ranked_protected_paths', []) if review is not None else (),
             reviewed_items=review['items'] if review is not None else (),
         )
         if review is not None:
-            review.update(removal_options=options, removal_offset=0,
-                          protected_apps=[app for app in apps if app.get('services')])
+            review.update(removal_options=options, removal_offset=0)
         lines = [f'**Removal options inside `{path}`**', measured]
         lines.extend(removal_option_page(options))
-        lines.extend(application_review_lines([row for row in apps if row.get('action') in {'review_dependency', 'inside_installation'}]))
         owner = review['target'].get('installed_owner') if review and not system_volume else None
         if owner and ntpath.normcase(owner['path']) != ntpath.normcase(path):
             lines.append(f"This folder is inside the registered installation of **{owner['name']}** "
                          f"at `{owner['path']}`. Removing files here can break the app.")
         examples = []
-        if item['kind'] == 'folder' and not any(self.evidence.within(path, app['path']) for app in apps):
-            excluded = {ntpath.normcase(row['path']) for row in apps}
+        if item['kind'] == 'folder':
+            excluded = {ntpath.normcase(row['path']) for row in options}
             examples = [path for path in self.evidence.program_file_examples(item, excluded)
                         if not driver_related(path)]
             if self.tools.scan_changes:
@@ -964,9 +980,22 @@ class DriveAssistant:
         return '\n\n'.join(lines)
 
     def confirm_removable(self, path):
-        if not self.evidence or windows_system_path(path, include_ancestors=True) or recycle_bin_path(path):
+        from ..platform.windows.delete_access import registered_service_images
+        from .deletion_review import review_contents
+
+        if not self.evidence:
             return None
-        return recheck_removable(self.evidence, path, self._sensitive_store())
+        self.evidence._full_applications = None
+        services = registered_service_images(with_types=True)
+        self.evidence._review_services = (time.monotonic() + 30, services)
+        key = ntpath.normcase(ntpath.normpath(path))
+        candidates = self.tools.cleanup_suggestions(ntpath.dirname(path), limit=None)
+        candidate = next((item for item in candidates if ntpath.normcase(item.path) == key), None)
+        if candidate is None:
+            return None
+        report = review_contents(self.evidence, path, self.tools._removal_assessment, store=self._sensitive_store(),
+                                 services=services, changes=self.tools.scan_changes, cleanup_candidates=(candidate,))
+        return candidate if report.get('target', {}).get('direct_cleanup') else None
 
     def remember_suggestions(self,suggestions):
         self.listed=[{'path':s.path} for s in suggestions]
@@ -2224,7 +2253,7 @@ class DriveAssistant:
                 return reply
             report = current[2]
             self._removal_details = (self.result, current, reply)
-            report.update(deletion_rows=self._deletion_rows(report, contents=contents),
+            report.update(deletion_rows=self._deletion_rows(report, contents=contents, include_protected=explain_contents),
                           deletion_offset=0, deletion_question=question)
             if contents:
                 self._numbered_results = {}
@@ -3438,10 +3467,6 @@ class DriveAssistant:
                         raise ValueError('Unverified response path.')
                     if any(lookup['name']=='find_duplicates' and lookup['result'].get('groups') for lookup in self.last_context.get('lookups',[])):
                         reply+=' Their contents have not been compared, so these are possible duplicates only.'
-                    if uninstall_paths:
-                        self.last_suggestions=[self.tools._uninstall_actions[ntpath.normcase(path)] for path in uninstall_paths
-                                               if ntpath.normcase(path) in self.tools._uninstall_actions
-                                               and (not subject or any(self.evidence.within(path,scope) for scope in self.focus))]
                     self.last_timings['status']='model_answer'
                     return finish(reply)
                 if turn==2: raise ValueError('Investigation limit reached.')

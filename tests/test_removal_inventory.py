@@ -114,9 +114,8 @@ class RemovalInventoryTests(unittest.TestCase):
 
         assistant = DriveAssistant(scan({"Games/Portable/launcher.exe": 30}), OllamaClient(transport=respond))
         with patch.object(assistant, "_sensitive_store", return_value=self.store), \
-             patch("sage.services.conversation.inventory_report", side_effect=lambda *args, **kwargs: inventory_report(
-                 *args, **kwargs, apps=[], packages=[], personal=(), probe_path=allow,
-                 dependencies=lambda _: ([], True))):
+             patch.object(assistant.evidence, '_installed_applications', return_value=[]), \
+             patch('sage.services.deletion_review.registered_service_images', return_value=([], True)):
             answer = assistant.ask(r'Can I delete "E:\Games\Portable"?')
         self.assertTrue(answer.startswith("**No, I can't recommend deleting it yet.**"))
         self.assertIn('stop the game from opening through that launcher', answer)
@@ -396,12 +395,13 @@ class RemovalInventoryTests(unittest.TestCase):
 
     def test_natural_cleanup_phrasing_and_typos_use_one_inventory(self):
         assistant = DriveAssistant(
-            scan({"Apps/Editor/app.exe": 20}),
+            scan({"Apps/Editor/app.exe": 20, "Apps/Cache/data.bin": 20}),
             OllamaClient(transport=lambda _: {"message": {"content": json.dumps(
                 {"goal": "cleanup_inventory", "scope": "Apps"})}}),
         )
         apps = [{"name": "Editor", "path": r"E:\Apps\Editor"}]
-        cleanup = [CleanupSuggestion(r"E:\Apps\Cache", "Cache", "App cache.", 20)]
+        cleanup = [CleanupSuggestion(r"E:\Apps\Cache", "Cache", "App cache.", 20),
+                   CleanupSuggestion(r"E:\Apps\Missing", "Missing", "Unscanned cache.", 50)]
         for prompt in (r"What can I get rid of in E:\Apps?", r"What can I deelete in E:\Apps?"):
             with self.subTest(prompt=prompt), \
                  patch.object(assistant.tools, "_optional_applications", return_value=apps) as app_query, \
@@ -410,6 +410,7 @@ class RemovalInventoryTests(unittest.TestCase):
                 app_query.assert_not_called()
                 self.assertNotIn("**Editor**", reply)
                 self.assertIn("App cache", reply)
+                self.assertNotIn(r"E:\Apps\Missing", reply)
                 self.assertEqual(assistant.last_suggestions, [])
 
     def test_large_app_inventory_is_scoped_to_each_folder_and_subfolder(self):

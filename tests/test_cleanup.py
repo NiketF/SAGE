@@ -220,6 +220,26 @@ class PermanentDeleteTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             delete_permanently(os.path.abspath(os.sep))
 
+    def test_verified_cache_clear_leaves_new_files_in_place(self):
+        with tempfile.TemporaryDirectory() as root:
+            cache = os.path.join(root, 'cache')
+            folder = os.path.join(cache, 'nested')
+            os.makedirs(folder)
+            known = os.path.join(folder, 'known.data')
+            new = os.path.join(folder, 'new.data')
+            with open(known, 'wb') as stream:
+                stream.write(b'verified cache data')
+
+            def validate():
+                verified = {path: os.lstat(path).st_ino for path in (folder, known)}
+                with open(new, 'wb') as stream:
+                    stream.write(b'file added after validation')
+                return verified
+
+            self.assertEqual(delete_permanently(cache, contents_only=True, validate=validate), 1)
+            self.assertFalse(os.path.exists(known))
+            self.assertTrue(os.path.isfile(new))
+
 
 if __name__ == "__main__":
     unittest.main()

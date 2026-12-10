@@ -874,7 +874,7 @@ class DeletionReviewTests(unittest.TestCase):
         self.assertIn('no verified removal option', reply)
         self.assertEqual(assistant.last_timings['model_calls'], 1)
 
-    def test_deletion_review_pages_eight_items_and_explains_protected_items(self):
+    def test_cleanup_pages_eight_items_and_excludes_protected_entries(self):
         scope = r'E:\Projects'
         names = {f'Projects/Work{i:02d}/data.txt': 500 - i for i in range(21)}
         names.update({'Projects/Catalogued/needed.dat': 1000,
@@ -898,19 +898,66 @@ class DeletionReviewTests(unittest.TestCase):
              patch.object(assistant.evidence, '_installed_applications', return_value=[]), \
              patch('sage.services.deletion_review.registered_service_images', return_value=([service], True)):
             first = assistant.ask(fr'What can I delete in "{scope}"?')
-            self.assertIn('1–8 of 23', first)
-            self.assertIn('FixtureService could stop running.', first)
-            self.assertIn('You should not delete this item.', first)
+            self.assertRegex(first, r'1[–-]8 of 21')
+            self.assertNotIn('FixtureService', first)
+            self.assertNotIn('Catalogued', first)
             self.assertIn('Review this item before deleting it.', first)
-            self.assertNotIn('Work06', first)
+            self.assertNotIn('Work08', first)
             self.assertEqual(assistant.reply_actions[0]['label'], 'View more')
             second = assistant.ask('show more deletion items')
             third = assistant.ask('show more deletion items')
-        self.assertIn('9–16 of 23', second)
-        self.assertIn('17–23 of 23', third)
+        self.assertRegex(second, r'9[–-]16 of 21')
+        self.assertRegex(third, r'17[–-]21 of 21')
         self.assertNotIn('Work05', second)
-        self.assertEqual([len(batch) for batch in batches], [8, 8, 7])
+        self.assertEqual([len(batch) for batch in batches], [8, 8, 5])
         self.assertEqual(assistant.reply_actions, [])
+
+    def test_cleanup_shows_deep_app_under_sensitive_parent_and_excludes_driver(self):
+        scope = r'C:\Program Files'
+        app = scope + r'\Suite\Optional Tool'
+        driver = scope + r'\Suite\Hardware Worker'
+        apps = [{'name': name, 'location': path, 'location_verified': True, 'uninstall_available': True,
+                 'uninstall_string': 'fixture', 'publisher': 'Example Vendor'}
+                for name, path in [('Optional Tool', app), ('Hardware Worker', driver)]]
+        services = [(app + r'\helper.exe', 'PreviewWorker', 0x10),
+                    (driver + r'\helper.exe', 'OtherWorker', 0x1)]
+        assistant = DriveAssistant(scan({'Program Files/Suite/Optional Tool/helper.exe': 100,
+                                         'Program Files/Suite/Hardware Worker/helper.exe': 1000}, drive='C:'))
+        self.store.record(scope, reason='Protect the parent folder', source='fixture')
+        with patch.dict('os.environ', {'SystemRoot': r'C:\Windows'}), \
+             patch.object(assistant.client, 'runtime_state', return_value='Offline'), \
+             patch.object(assistant, '_sensitive_store', return_value=self.store), \
+             patch.object(assistant.evidence, '_installed_applications', return_value=apps), \
+             patch('sage.services.deletion_review.registered_service_images', return_value=(services, True)), \
+             patch('sage.services.deletion_review.version_info', return_value={
+                 'ProductName': 'Optional Tool', 'CompanyName': 'Example Vendor'}):
+            reply = assistant.ask(fr'What can I delete inside "{scope}"?')
+        self.assertIn(app, reply)
+        self.assertNotIn(driver, reply)
+        self.assertEqual([(row.path, row.action) for row in assistant.last_suggestions], [(app, 'review_app')])
+
+    def test_scoped_chat_offers_only_verified_browser_cache_for_direct_clearing(self):
+        scope = r'C:\Users\Ada\AppData\Local'
+        cache = scope + r'\Google\Chrome\User Data\Default\Cache'
+        unsafe_cache = scope + r'\Google\Chrome\User Data\Other\Cache'
+        assistant = DriveAssistant(scan({
+            'Users/Ada/AppData/Local/Google/Chrome/User Data/Default/Cache/data_0': 50 * 1024**2,
+            'Users/Ada/AppData/Local/Google/Chrome/User Data/Other/Cache/login data': 75 * 1024**2,
+        }, drive='C:'))
+        with patch.dict('os.environ', {'SystemRoot': r'C:\Windows'}), \
+             patch.object(assistant.client, 'runtime_state', return_value='Offline'), \
+             patch.object(assistant, '_sensitive_store', return_value=self.store), \
+             patch.object(assistant.evidence, '_installed_applications', return_value=[]), \
+             patch('sage.platform.windows.delete_access.registered_service_images', return_value=([], True)), \
+             patch('sage.services.deletion_review.registered_service_images', return_value=([], True)):
+            reply = assistant.ask(fr'What can I delete inside "{scope}"?')
+            self.assertIn(cache, reply)
+            self.assertIn('permanently clear the cache contents', reply)
+            self.assertNotIn(unsafe_cache, reply)
+            self.assertEqual([item.path for item in assistant.last_suggestions], [cache])
+            self.assertIsNotNone(assistant.confirm_removable(cache))
+            self.store.record(cache + r'\data_0', reason='Required data', source='fixture')
+            self.assertIsNone(assistant.confirm_removable(cache))
 
     def test_semantic_removal_request_uses_verified_file_verdicts(self):
         path = r'E:\Work\Budget\forecast.xlsx'
