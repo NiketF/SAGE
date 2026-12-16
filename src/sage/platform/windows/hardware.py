@@ -332,7 +332,11 @@ def read_hardware_snapshot():
     unmapped_families = set(families)
     if families:
         for package in package_roots(monotonic() + 0.25):
-            parts = package['full_name'].casefold().split('_')
+            identity = package.get('full_name')
+            location = package.get('location')
+            if not isinstance(identity, str) or not isinstance(location, str) or not ntpath.isabs(location):
+                continue
+            parts = identity.casefold().split('_')
             if len(parts) == 5 and (family := parts[0] + '_' + parts[-1]) in families:
                 paths[package['location']] = family, families[family], 'device companion'
                 unmapped_families.discard(family)

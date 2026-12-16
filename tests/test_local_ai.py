@@ -83,7 +83,8 @@ class ConversationTests(unittest.TestCase):
         ]
         response = io.BytesIO(b"\n".join(json.dumps(chunk).encode() for chunk in chunks))
         tokens = []
-        with patch("sage.services.local_ai.urllib.request.build_opener") as opener:
+        with patch.object(OllamaClient, '_model_status', return_value=(True, {'context_length': 4096})), \
+             patch("sage.services.local_ai.urllib.request.build_opener") as opener:
             opener.return_value.open.return_value = response
             client = OllamaClient()
             message = client.chat([{"role": "user", "content": "size?"}], tokens.append)
@@ -93,7 +94,8 @@ class ConversationTests(unittest.TestCase):
 
     def test_incomplete_stream_does_not_silently_succeed(self):
         response = io.BytesIO(b'{"message":{"content":"partial"},"done":false}\n')
-        with patch("sage.services.local_ai.urllib.request.build_opener") as opener:
+        with patch.object(OllamaClient, '_model_status', return_value=(True, {'context_length': 4096})), \
+             patch("sage.services.local_ai.urllib.request.build_opener") as opener:
             opener.return_value.open.return_value = response
             with self.assertRaisesRegex(RuntimeError, "before completion"):
                 OllamaClient().chat([])

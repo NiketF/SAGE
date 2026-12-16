@@ -138,6 +138,35 @@ class QtRuntimeTests(unittest.TestCase):
         action.args[1]()
         confirm.assert_called_once_with(cache)
 
+    def test_scan_prompts_rank_folders_and_submit_the_exact_scope(self):
+        from sage.services.conversation import DriveAssistant
+        from sage.ui.application import SageController
+        from sage.ui.qt_application import QtApplication
+        from test_removal_inventory import scan
+
+        app = QApplication.instance() or QApplication([])
+        with patch.object(SageController, '_warm_ai'), patch.object(QtApplication, '_load_volumes'), \
+             patch.object(QtApplication, '_bring_to_front'):
+            window = QtApplication()
+            try:
+                chat = window.assistant_panel
+                conversation = DriveAssistant(scan({'Large/a': 50, 'Small/b': 8, 'Middle/c': 20}))
+                chat.set_scan_prompts(conversation=conversation)
+                buttons = [chat._prompt_layout.itemAt(index).widget() for index in range(6)]
+                self.assertEqual([button.toolTip().split(' · ')[0] for button in buttons],
+                                 [r'E:\Large', r'E:\Large', r'E:\Middle', r'E:\Middle', r'E:\Small', r'E:\Small'])
+                chat.set_selected_item(r'E:\Small')
+                with patch.object(window, '_answer', return_value='') as answer:
+                    buttons[0].click()
+                answer.assert_called_once_with('What can I delete in "E:\Large"?', '', use_selection=False)
+                self.assertEqual(chat.request_workflow, 'auto')
+                self.assertEqual(chat.get_selected_item(), r'E:\Small')
+                with patch.object(window._conversation, 'start_indexing', new_callable=Mock) as start_indexing:
+                    window._begin_file_index()
+                self.assertTrue(start_indexing.call_args.kwargs['build_similarity'])
+            finally:
+                window.close()
+
     def test_alt_shows_mentions_and_ctrl_v_pastes_normally(self):
         from PySide6.QtCore import Qt
         from PySide6.QtTest import QTest

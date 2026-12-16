@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import http.client
+import io
 import json
+import select
 import ntpath
 import re
 import time
@@ -15,7 +18,7 @@ import urllib.error
 import urllib.request
 import urllib.parse
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from ..models import ScanResult
@@ -102,6 +105,38 @@ CLEANUP_INTENT = re.compile(
     r"|low (?:on )?(?:disk )?space|(?:what|which) (?:files|folders|items|things|stuff|can|should)\b.*\b(?:delete|remove))",
     re.I,
 )
+
+
+class _ReplySocket:
+    """Provide HTTPResponse a file that checks Stop while a read is idle."""
+
+    def __init__(self, connection, cancelled):
+        self.connection = connection
+        self.cancelled = cancelled
+
+    def makefile(self, _mode):
+        connection = self.connection
+        cancelled = self.cancelled
+        raw = connection.makefile("rb", buffering=0)
+
+        class Reader(io.RawIOBase):
+            def readable(self):
+                return True
+
+            def readinto(self, buffer):
+                while not cancelled():
+                    readable, _, _ = select.select([connection], [], [], 0.1)
+                    if readable:
+                        return raw.readinto(buffer)
+                raise OSError("The local AI reply was stopped.")
+
+            def close(self):
+                try:
+                    raw.close()
+                finally:
+                    super().close()
+
+        return io.BufferedReader(Reader())
 
 
 class OllamaClient:
@@ -273,13 +308,44 @@ class OllamaClient:
             raise RuntimeError('The installed Ollama runtime did not become available. Check its startup before asking again.')
 
     @staticmethod
-    def _request(payload: dict, on_token: Callable[[str], None] | None = None, *, timeout_seconds: float | None = None, on_connection=None, first_output_wait=None) -> dict:
-        budget = timeout_seconds if timeout_seconds is not None else OLLAMA_RESPONSE_TIMEOUT_SECONDS
-        if budget <= 0:
+    @contextmanager
+    def _open_chat(request, timeout_seconds, on_connection, cancelled, first_output_wait):
+        if timeout_seconds is not None:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(request, timeout=min(first_output_wait or OLLAMA_TIMEOUT_SECONDS, timeout_seconds)) as response:
+                connection = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+                if on_connection:
+                    on_connection(connection)
+                yield response, connection
+            return
+
+        endpoint = urllib.parse.urlsplit(request.full_url)
+        connection = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=5)
+        try:
+            connection.connect()
+            sock = connection.sock
+            sock.settimeout(None)
+            connection.response_class = lambda source, **kwargs: http.client.HTTPResponse(
+                _ReplySocket(source, cancelled), **kwargs
+            )
+            if on_connection:
+                on_connection(sock)
+            connection.request("POST", endpoint.path, body=request.data, headers=request.headers)
+            with connection.getresponse() as response:
+                if response.status >= 400:
+                    raise RuntimeError(f"Local Ollama returned HTTP {response.status}.")
+                yield response, sock
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _request(payload: dict, on_token: Callable[[str], None] | None = None, *, timeout_seconds: float | None = OLLAMA_RESPONSE_TIMEOUT_SECONDS, on_connection=None, cancelled=lambda: False, first_output_wait=None) -> dict:
+        budget = None if timeout_seconds == float('inf') else (
+            OLLAMA_RESPONSE_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds)
+        if budget is not None and budget <= 0:
             raise RuntimeError("The response time limit was reached.")
-        deadline = time.monotonic() + budget
+        deadline = time.monotonic() + budget if budget is not None else None
         expired = threading.Event()
-        first_wait = min(first_output_wait or OLLAMA_TIMEOUT_SECONDS, budget)
         receiving = False
         request = urllib.request.Request(
             OLLAMA_CHAT_URL,
@@ -288,10 +354,7 @@ class OllamaClient:
             method="POST",
         )
         try:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open(request, timeout=first_wait) as response:
-                connection = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
-                if on_connection: on_connection(connection)
+            with OllamaClient._open_chat(request, budget, on_connection, cancelled, first_output_wait) as (response, connection):
                 def cancel():
                     expired.set()
                     if connection is not None:
@@ -299,13 +362,14 @@ class OllamaClient:
                             connection.shutdown(socket.SHUT_RDWR)
                         except OSError:
                             pass
-                timer = threading.Timer(max(0, deadline - time.monotonic()), cancel)
-                timer.daemon = True
-                timer.start()
+                if deadline is not None:
+                    timer = threading.Timer(max(0, deadline - time.monotonic()), cancel)
+                    timer.daemon = True
+                    timer.start()
                 pieces: list[str] = []
                 tool_calls = []
                 for line in response:
-                    if not receiving and (expired.is_set() or time.monotonic() >= deadline):
+                    if not receiving and (expired.is_set() or (deadline is not None and time.monotonic() >= deadline)):
                         raise TimeoutError()
                     if not line.strip():
                         continue
@@ -321,13 +385,15 @@ class OllamaClient:
                         raise RuntimeError("Local model requested an unavailable tool.")
                     tool_calls.extend(message.get("tool_calls") or [])
                     content = message.get("content") or ""
-                    if not receiving and (content or tool_calls or message.get("thinking")):
-                        timer.cancel()
-                        if expired.is_set():
-                            raise TimeoutError()
+                    if not receiving and (content or tool_calls or message.get('thinking')):
                         receiving = True
-                        if connection is not None:
-                            connection.settimeout(OLLAMA_TIMEOUT_SECONDS)
+                        if deadline is not None:
+                            timer.cancel()
+                            if expired.is_set():
+                                receiving = False
+                                raise TimeoutError()
+                            if connection is not None:
+                                connection.settimeout(OLLAMA_TIMEOUT_SECONDS)
                     if not isinstance(content,str):
                         raise RuntimeError('Local model returned invalid text.')
                     if content:
@@ -339,15 +405,16 @@ class OllamaClient:
                         if tool_calls:
                             chunk["message"]["tool_calls"] = tool_calls
                         return chunk
-                if not receiving and (expired.is_set() or time.monotonic() >= deadline):
+                if not receiving and (expired.is_set() or (deadline is not None and time.monotonic() >= deadline)):
                     raise TimeoutError()
                 raise RuntimeError("Local Ollama ended its response before completion.")
         except TimeoutError as exc:
-            reason = ("The local AI response time limit was reached." if not receiving and (expired.is_set() or time.monotonic() >= deadline)
-                      else f"Local Ollama stopped responding for {OLLAMA_TIMEOUT_SECONDS if receiving else first_wait:g} seconds.")
+            reason = ("The local AI response time limit was reached." if not receiving and (expired.is_set() or (deadline is not None and time.monotonic() >= deadline))
+                      else f"Local Ollama stopped responding for {OLLAMA_TIMEOUT_SECONDS if receiving else min(first_output_wait or OLLAMA_TIMEOUT_SECONDS, budget):g} seconds." if budget is not None
+                      else "Could not connect to the local Ollama service.")
             raise RuntimeError(reason) from exc
-        except (OSError, ValueError, urllib.error.URLError) as exc:
-            if expired.is_set() or time.monotonic() >= deadline:
+        except (OSError, ValueError, http.client.HTTPException, urllib.error.URLError) as exc:
+            if not receiving and (expired.is_set() or (deadline is not None and time.monotonic() >= deadline)):
                 raise RuntimeError("The local AI response time limit was reached.") from exc
             raise RuntimeError(f"Local Ollama is unavailable: {exc}") from exc
         finally:
@@ -397,7 +464,8 @@ class OllamaClient:
                     self._ensure_server(cancelled=self._cancelled)
                 first_wait = OLLAMA_WARM_FIRST_OUTPUT_SECONDS if resident else OLLAMA_MODEL_LOAD_TIMEOUT_SECONDS
                 response = self._request(payload, receive, timeout_seconds=timeout_seconds,
-                                         on_connection=self._bind_socket, first_output_wait=first_wait)
+                                         on_connection=self._bind_socket, first_output_wait=first_wait,
+                                         cancelled=self._cancelled.is_set)
                 self._runtime_states[self.model] = "Online"
                 if state in {"Unloaded", "Offline"}:
                     self._owned_residency.add(self.model)
@@ -659,38 +727,8 @@ class ConversationAssistant:
         }
 
     def _paths_in(self, text: str, *, quoted: bool = False) -> list[str]:
-        # ponytail: unquoted paths may have an ordinary trailing sentence.
-        # Strip only recognized predicates/titles, never shorten until a path exists.
-        # Quote a path with a predicate-like name to remove that grammar ambiguity.
-        paths = []
-        for match in re.finditer(r'[A-Za-z]:\\(?:(?![A-Za-z]:\\)[^\n"\x60*?<>|])*', text):
-            value = match[0].strip()
-            single_quoted = match.start() > 0 and text[match.start() - 1] == "'"
-            if single_quoted and "'" in value:
-                value = value.split("'", 1)[0]
-            if self.evidence and "error" not in self.evidence.inspect(value.rstrip(" .!,;")):
-                paths.append(value.rstrip(" .!,;"))
-                continue
-            words = value.split(" ")
-            clause = r"(?:should|can|could|what|does|do|is|are|uses|holds|contains|takes|removable|safe to|to free|to save|for cleanup|in|inside|under|within|instead|somewhere else)\b"
-            prefix = next((candidate for end in range(len(words) - 1, 0, -1)
-                           if (re.match(clause, " ".join(words[end:]), re.I)
-                               or (" ".join(words[end:]).strip() == "to" and re.match(r'[A-Za-z]:\\', text[match.end():])))
-                           and self.evidence and "error" not in self.evidence.inspect(candidate := " ".join(words[:end]).rstrip(" .!,;"))), None)
-            if prefix:
-                if prefix not in paths:
-                    paths.append(prefix)
-                continue
-            enclosed = match.start() > 0 and text[match.start() - 1] in '"\x60\x27'
-            if not enclosed:
-                value = re.split(r"\s+(?=(?:should|can|could|what|does|do|is|are|uses|holds|contains|takes|removable|safe to|to free|to save|for cleanup|instead)\b)", value, maxsplit=1, flags=re.I)[0]
-                if quoted:
-                    for suggestion in self.cleanup_suggestions():
-                        value = re.split(r"\s+(?:[—–-]\s*)?" + re.escape(suggestion.title) + r"\b", value, maxsplit=1, flags=re.I)[0]
-                value = value.rstrip(" .!,;")
-            if value and value not in paths:
-                paths.append(value)
-        return paths
+        from .interpretation import supplied_paths
+        return supplied_paths(text, self.evidence, self.cleanup_suggestions() if quoted else ())
 
     def _request(self, question: str) -> dict:
         # ponytail: bounded intent families, not unrestricted language understanding.

@@ -109,6 +109,20 @@ def removal_options(apps, cleanup, reviewed=(), *, protected_paths=(), reviewed_
                                              -(row.get('allocated') or 0), row['path'].casefold()))
 
 
+def assessed_options(report, *, include_review=False):
+    """Use the same verified operations and personal review rows on every surface."""
+    options = removal_options((), (), report.pop('ranked_cleanup', ()),
+                              protected_paths=report.pop('ranked_protected_paths', ()),
+                              reviewed_items=report['items'], include_review=include_review)
+    rows = {ntpath.normcase(row['path']): row for row in options}
+    for row in report.get('directory_reviews', ()):
+        rows.setdefault(ntpath.normcase(row['path']), row)
+    for row in report.get('personal_reviews', ()):
+        rows[ntpath.normcase(row['path'])] = dict(row, review_verdict='Needs review')
+    return sorted(rows.values(), key=lambda row: (row.get('allocated') is None,
+                  -(row.get('allocated') or 0), row['path'].casefold()))
+
+
 def application_removal_details(row):
     """Use registration text and recognizable software categories, not product exceptions."""
     purpose = ' '.join((row.get('description') or '').split())[:180].rstrip('.')
@@ -144,9 +158,6 @@ def removal_option_page(rows, offset=0, *, limit=REMOVAL_PAGE_SIZE, unified=Fals
         if reason is None:
             reason = (application_removal_details(row) +
                       " You can uninstall it if you no longer use it. Use Installed apps and keep any app data you still need.")
-            if row['name'].casefold() == 'ollama':
-                reason = ("Ollama runs local AI models for tools and projects. Uninstalling it stops their "
-                          "local model requests until you restore Ollama or select another provider. Use Installed apps.")
         size = row.get('space')
         if not size or size == 'pending':
             size = 'size unavailable'
@@ -157,7 +168,8 @@ def removal_option_page(rows, offset=0, *, limit=REMOVAL_PAGE_SIZE, unified=Fals
             route or (row.get('method') if row.get('review_explanation') else ''),
         ) if part)
         if limit is None:
-            verdict = 'Review uninstall' if row.get('action') == 'review_for_uninstall' else 'Cleanup with conditions'
+            verdict = row.get('review_verdict') or (
+                'Review uninstall' if row.get('action') == 'review_for_uninstall' else 'Cleanup with conditions')
             lines.append(f"**`{row['path']}` ({size})** · {verdict}\n\n{details}")
         else:
             verdict = row.get('review_verdict')
@@ -197,6 +209,7 @@ class ToolRegistry:
     """Executes only approved read-only tools with strict argument validation."""
 
     _SPECS: dict[str, ToolSpec] = {
+        'query_drive': ToolSpec(('group_by', 'aggregate'), ('scope', 'limit')),
         "search_names": ToolSpec(("query",), ("scope", "limit")),
         "search_content": ToolSpec(("query",), ("scope", "limit")),
         "inspect_path": ToolSpec(("path",)),
@@ -250,7 +263,15 @@ class ToolRegistry:
                            if app.get('location') and self.evidence.within(app['location'], root))
         protected_paths = tuple(sorted(blocked))
         if self._cleanup_blocked_paths != protected_paths:
-            self._cleanup_cache = None
+            # Retain unaffected suggestions when new restrictions arrive.
+            if self._cleanup_cache is not None and set(self._cleanup_blocked_paths) <= blocked:
+                self._cleanup_cache = [
+                    item for item in self._cleanup_cache
+                    if not any(self.evidence.within(item.path, path) or self.evidence.within(path, item.path)
+                               for path in protected_paths)
+                ]
+            else:
+                self._cleanup_cache = None
             self._scoped_cleanup_cache.clear()
             self._cleanup_blocked_paths = protected_paths
         if scope is None or ntpath.normcase(ntpath.normpath(scope)) == ntpath.normcase(root):
@@ -359,14 +380,14 @@ class ToolRegistry:
             'impact_analysis':'Add evidence about a verified item and a proposed action. References are clues, not verified runtime dependencies. System-volume items also include Windows-specific assessment.',
             'list_children':'Page through retained direct children using offset and limit. Follow next_offset for more; inspect returned paths before change advice.',
             'drive_overview':'Get whole-drive counts and size totals.',
-            'search_content':'Search approved local text excerpts. Missing results never prove no reference exists.',
+            'search_content':'File contents are unavailable. Search names, paths, or metadata meaning instead.',
             'find_references':'Find text that mentions a filename or identifier. Matches are clues, not verified runtime dependencies.',
             'find_duplicates':'Find possible duplicates by measured size. File contents are not compared.',
             'cleanup_candidates':'Get existing cleanup items in their original order, plus separate optional application uninstall reviews. Never delete application folders directly.'}
         query_descriptions={
             'semantic_search':'Natural-language meaning or purpose to retrieve, without scope/type/size/date clauses already supplied as filters.',
             'search_files':'A literal filename or name fragment explicitly requested, such as invoice or report.pdf. Omit for file-type/category requests; never repeat PDF, images, videos, documents or another type label as a filename query.',
-            'search_content':'The literal words or phrase to find INSIDE available text excerpts, not a filename or file-type category.'}
+            'search_content':'File contents are unavailable.'}
         return [{'type':'function','function':{'name':name,'description':description,
             'parameters':{'type':'object','properties':{key:({**fields[key],'description':query_descriptions[name]} if key=='query' and name in query_descriptions else fields[key]) for key in (*self._SPECS[name].required,*self._SPECS[name].optional)},
                           'required':list(self._SPECS[name].required),'additionalProperties':False}}}
@@ -491,6 +512,29 @@ class ToolRegistry:
     def _call(self, name: str, arguments: dict, *, search_totals=None, preview_terms=(), use_retained_scan=False, exclude_preview_path=None) -> dict:
         self.validate(name, arguments)
         arguments = dict(arguments)
+        if name == 'query_drive':
+            if arguments['group_by'] != 'extension' or arguments['aggregate'] != 'allocated_bytes':
+                raise ValueError('Unsupported storage comparison.')
+            if not self.evidence or not self.index or self.scan_changes and self.scan_changes.stale:
+                return {'error': 'A current scan and metadata index are required.'}
+            result = self.evidence.result
+            scope = arguments.get('scope') or result.volume.drive + '\\'
+            if not self.evidence.within(scope, result.volume.drive + '\\'):
+                raise ValueError('Choose a folder on the scanned drive.')
+            item = self.evidence.inspect(scope)
+            if item.get('kind') not in {'drive', 'folder'} or item.get('is_reparse_point'):
+                return {'error': 'Choose a verified folder or drive.'}
+            usage = self.index.extension_usage(result, item['path'], self._limit(arguments.get('limit')))
+            if usage is None:
+                return {'error': 'Wait for the current scan to finish indexing.'}
+            groups, missing = usage
+            lines = [f"Space by file extension in {item['path']}"]
+            lines.extend(f"{row['extension'] or '(no extension)'}: {format_bytes(row['allocated_bytes'])}"
+                         for row in groups)
+            if missing:
+                lines.append(f'Size unavailable for {missing} files.')
+            return dict(scope=item['path'], groups=groups, unknown_sizes=missing,
+                        answer='\n'.join(lines), read_only=True)
         if name=='report_fact':
             if not self.evidence: return {'error':'No scan loaded.'}
             if arguments['field']=='drive_capacity':
@@ -872,31 +916,7 @@ class ToolRegistry:
             return {"items": []}
 
         if name == "search_content":
-            if not self.index:
-                return {"items": [], "warning": "Content index is not available."}
-            hits=[{**row,'source':'indexed_text'} for row in self.index.search_content(arguments["query"], scope=arguments.get("scope"), limit=self._limit(arguments.get("limit"), 8))
-                  if self.evidence and 'error' not in self.evidence.inspect(row['path']) and self.evidence.within(row['path'],arguments['scope'])]
-            checked=0
-            if not hits and self.evidence:
-                # ponytail: one second / 64 small approved files per lookup, not an exhaustive audit.
-                # Narrow the scope or continue for larger searches; never block on a whole-drive text walk.
-                deadline=time.monotonic()+1
-                for path in self.index.content_candidates(arguments['scope']):
-                    if time.monotonic()>=deadline or len(hits)>=arguments.get('limit',8):break
-                    if not self.index._safe_for_content_index(path,ntpath.splitext(path)[1].casefold(),False):continue
-                    if self.index.include_paths and not any(self.evidence.within(path,p) for p in self.index.include_paths):continue
-                    if any(self.evidence.within(path,p) for p in self.index.exclude_paths):continue
-                    item=self.evidence.inspect(path)
-                    if 'error' in item:continue
-                    record=self.evidence.result.records[item['frn']]
-                    excerpt=self.evidence._read_excerpt(record,limit=self.index.max_content_bytes);checked+=1
-                    text=excerpt.get('text','') if excerpt.get('status')=='text' else ''
-                    match=re.search(re.escape(arguments['query']),text,re.I)
-                    if match:
-                        hits.append({'path':path,'snippet':text[max(0,match.start()-160):match.end()+160],
-                                     'source':'current_text_excerpt'})
-            return {"items":hits,'scope':arguments['scope'],'additional_files_checked':checked,
-                    "coverage":"Only approved bounded text excerpts were searched. No match does not prove the file is unreferenced."}
+            return {"items": [], "warning": "SAGE searches names and paths without reading file contents."}
 
         if name == "retrieve_context":
             if self.index:
@@ -921,14 +941,18 @@ class ToolRegistry:
         raise ValueError(f"Unsupported tool: {name}")
 
     def deletion_contents_review(self, scope, *, offset=0, limit=24, include_ranked=False, store=None,
-                                 exclude_kept=False, all_entries=False):
+                                 exclude_kept=False, all_entries=False, apps=None, services=None,
+                                 cleanup_candidates=None, cancelled=lambda: False, on_status=None):
         from .deletion_review import review_contents
         from .sensitive_store import SensitiveStore
+        if cleanup_candidates is None:
+            cleanup_candidates = self.cleanup_suggestions(scope, limit=None) if include_ranked else ()
         return review_contents(self.evidence, scope, self._removal_assessment,
+                               apps=apps, services=services, cancelled=cancelled, on_status=on_status,
                                store=store if store is not None else SensitiveStore(),
                                changes=self.scan_changes, offset=offset, limit=limit,
                                include_ranked=include_ranked, exclude_kept=exclude_kept, all_entries=all_entries,
-                               cleanup_candidates=self.cleanup_suggestions(scope, limit=None) if include_ranked else ())
+                               cleanup_candidates=cleanup_candidates)
 
     def _cleanup_candidates(self, scope, limit, *, full_apps=False, unified=False):
         items = self.cleanup_suggestions(scope, limit)
@@ -968,9 +992,9 @@ class ToolRegistry:
                 lines.append(f"{number}. `{path}` ({row.get('allocated_display', 'size unavailable')}){purpose}")
         apps = cleanup['optional_applications']
         contents = cleanup['contents_review']
-        options = removal_options((), (), contents.pop('ranked_cleanup', []),
-                                  protected_paths=contents.pop('ranked_protected_paths', []),
-                                  reviewed_items=contents['items'], include_review=unified)
+        if 'error' in contents:
+            return {'error': contents['error']}
+        options = assessed_options(contents, include_review=unified)
         contents.update(removal_options=options, removal_offset=0, separate_listing=True, unified=unified)
         lines.extend(removal_option_page(options, unified=unified))
         if not options:

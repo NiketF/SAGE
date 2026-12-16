@@ -128,7 +128,7 @@ class AssistantPanel(ttk.Frame):
         workflow_bar=ttk.Frame(footer,style="Surface.TFrame")
         workflow_bar.grid(row=6,column=0,sticky="ew",pady=(8,0))
         workflow_bar.columnconfigure(0,weight=1)
-        self.semantic_text=tk.StringVar(value="Similarity search uses filenames, hierarchy and approved text only.")
+        self.semantic_text=tk.StringVar(value="Similarity search uses filenames and folder hierarchy.")
         self.semantic_label=ttk.Label(footer,textvariable=self.semantic_text,style="SurfaceMuted.TLabel",width=1)
         self.semantic_label.grid(row=8,column=0,sticky="ew",pady=(4,0))
         self.semantic_label.bind('<Configure>',lambda event:self.semantic_label.configure(wraplength=max(80,event.width)))

@@ -567,25 +567,20 @@ class DeletionReviewTests(unittest.TestCase):
         self.assertIn('Contents and deletion impact review', assistant.ask('show deletion details'))
         self.assertEqual(assistant.last_timings['model_calls'], 0)
 
-    def test_chat_c_drive_contents_explain_distinct_impacts(self):
+    def test_drive_cleanup_only_lists_reviewable_files(self):
         def respond(payload):
-            if payload['format']['required'] == ['goal']:
-                data = {'goal': 'cleanup_inventory', 'scope': 'C drive', 'investigate': True}
-            else:
-                items = json.loads(payload['messages'][-1]['content'])['items']
-                self.assertEqual({row['path'] for row in items.values()}, {r'C:\Windows', r'C:\Users'})
-                data = {key: 'Deleting system files can stop Windows from starting.' if row['path'] == r'C:\Windows'
-                        else 'The files stored by these users could be lost.' for key, row in items.items()}
+            self.assertEqual(payload['format']['required'], ['goal'])
+            data = {'goal': 'cleanup_inventory', 'scope': 'C drive', 'investigate': True}
             return {'message': {'content': json.dumps(data)}}
 
         result = scan({'Windows/System32/main.dll': 20, 'Users/Ada/Downloads/report.pdf': 5}, drive='C:')
         assistant = DriveAssistant(result, OllamaClient(transport=respond))
         with patch.object(assistant, '_sensitive_store', return_value=self.store):
             reply = assistant.ask('What can I remove inside C drive and what could it affect?')
-        self.assertIn('You should not delete this item.', reply)
-        self.assertIn('stop Windows from starting', reply)
-        self.assertNotIn('Contents and deletion impact review', reply)
-        self.assertEqual(assistant.last_timings['model_calls'], 2)
+        self.assertIn('report.pdf', reply)
+        self.assertIn('local copy', reply)
+        self.assertNotIn('Windows', reply)
+        self.assertFalse(assistant.last_suggestions)
 
     def test_chat_drive_root_impact_is_available_without_a_generation_call(self):
         def respond(payload):

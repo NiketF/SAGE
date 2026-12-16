@@ -137,23 +137,10 @@ class DriveIndex:
                 );
 
 
-                CREATE TABLE IF NOT EXISTS content_chunks (
-                    path TEXT NOT NULL,
-                    chunk_index INTEGER NOT NULL,
-                    snippet TEXT NOT NULL,
-                    PRIMARY KEY (path, chunk_index)
-                );
-
-                CREATE VIRTUAL TABLE IF NOT EXISTS content_fts USING fts5(path, snippet);
                 """
             )
             for name, expression in FILE_INDEXES:
                 conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {expression}")
-            if conn.execute('PRAGMA user_version').fetchone()[0] < 2:
-                # Reuse chunk row IDs so replacing one file does not scan the FTS table.
-                conn.execute('DELETE FROM content_fts')
-                conn.execute('INSERT INTO content_fts(rowid,path,snippet) SELECT rowid,path,snippet FROM content_chunks')
-                conn.execute('PRAGMA user_version=2')
         self._ready = True
 
     def record_fact(self, path, field, value, answer, *, source, scan_time=None):
@@ -174,39 +161,14 @@ class DriveIndex:
                     'source':row[2],'scan_time':row[3],'measured_at':row[4]}
         finally:conn.close()
 
-    @staticmethod
-    def _safe_for_content_index(path: str, extension: str, is_reparse: bool) -> bool:
-        if is_reparse or extension not in _APPROVED_TEXT_EXTENSIONS:
-            return False
-        parts = {part.casefold() for part in ntpath.normpath(path).split("\\") if part}
-        parts.add(ntpath.splitext(ntpath.basename(path))[0].casefold())
-        return not bool(parts & _SENSITIVE_SEGMENTS)
-
-    def _replace_content(self, conn: sqlite3.Connection, path: str, text: str) -> None:
-        for row in conn.execute('SELECT rowid FROM content_chunks WHERE path=?', (path,)).fetchall():
-            conn.execute('DELETE FROM content_fts WHERE rowid=?', (row[0],))
-        conn.execute("DELETE FROM content_chunks WHERE path = ?", (path,))
-        chunk_size = 500
-        for index, start in enumerate(range(0, len(text), chunk_size)):
-            if index >= self.max_chunks_per_file:
-                break
-            snippet = text[start : start + chunk_size].strip()
-            if not snippet:
-                continue
-            cursor = conn.execute(
-                "INSERT OR REPLACE INTO content_chunks(path, chunk_index, snippet) VALUES(?, ?, ?)",
-                (path, index, snippet),
-            )
-            conn.execute("INSERT INTO content_fts(rowid, path, snippet) VALUES(?, ?, ?)", (cursor.lastrowid, path, snippet))
-
     def update_scan(self, result: ScanResult, *, index_content: bool = True, cancelled=None, progress=None,
                     include_paths: tuple = (), exclude_paths: tuple = (), content_seconds: float = 2,
                     wait_for_sizes=None, on_metadata_ready=None) -> None:
-        """Publish one complete metadata revision, then collect approved excerpts."""
+        """Publish one complete metadata-only revision."""
         self.ensure_schema()
         self.include_paths = include_paths
         self.exclude_paths = exclude_paths
-        stamp = time.time_ns()
+        stamp = max(time.time_ns(), getattr(self, '_published_stamp', 0) + 1)
         drive = result.volume.drive.upper()
         total = len(result.records)
         pending = []
@@ -234,12 +196,6 @@ class DriveIndex:
                 # inserted rows. The primary path constraint stays in place.
                 for name, _ in FILE_INDEXES:
                     conn.execute(f"DROP INDEX {name}")
-            # Normally very few files have approved text. Read it once so the
-            # metadata pass does not need a separate SELECT for every record.
-            previous = {row[0]: (row[1], row[2]) for row in conn.execute(
-                "SELECT path,logical_bytes,modified_time FROM files WHERE scan_drive=? AND content_indexed=1",
-                (drive,),
-            )}
             statement = """
                 INSERT INTO files(path,parent_path,name,extension,is_directory,logical_bytes,
                                   allocated_bytes,modified_time,scan_drive,indexed_at)
@@ -251,12 +207,6 @@ class DriveIndex:
                     scan_drive=excluded.scan_drive,indexed_at=excluded.indexed_at
             """
 
-            def invalidate_excerpt(path, record):
-                old = previous.get(path)
-                if old is not None and (not record.modified or old != (record.logical_size, record.modified)):
-                    self._replace_content(conn, path, "")
-                    conn.execute("UPDATE files SET content_indexed=0 WHERE path=?", (path,))
-
             batch = []
             for count, (record, path, parent) in enumerate(result.iter_paths(), 1):
                 check_cancelled()
@@ -264,8 +214,6 @@ class DriveIndex:
                 logical, allocated = (None, None) if pending_size else sizes(record)
                 if pending_size:
                     pending.append((record, path))
-                else:
-                    invalidate_excerpt(path, record)
                 batch.append((path, parent, record.name, ntpath.splitext(record.name)[1].casefold(),
                               int(record.is_directory), logical, allocated, int(record.modified or 0), drive, stamp))
                 if len(batch) >= 2048:
@@ -281,58 +229,45 @@ class DriveIndex:
                 def final_sizes():
                     for record, path in pending:
                         check_cancelled()
-                        invalidate_excerpt(path, record)
                         yield *sizes(record), path
                 conn.executemany("UPDATE files SET logical_bytes=?,allocated_bytes=? WHERE path=?", final_sizes())
-            # Stale rows with no excerpts can be deleted in one SQL statement.
             if fresh_database:
                 for name, expression in FILE_INDEXES:
                     check_cancelled()
                     conn.execute(f"CREATE INDEX {name} ON {expression}")
             else:
-                for (path,) in conn.execute(
-                    "SELECT files.path FROM files WHERE scan_drive=? AND indexed_at<>? AND "
-                    "EXISTS (SELECT 1 FROM content_chunks WHERE content_chunks.path=files.path)",
-                    (drive, stamp),
-                ).fetchall():
-                    check_cancelled()
-                    self._replace_content(conn, path, "")
                 conn.execute("DELETE FROM files WHERE scan_drive=? AND indexed_at<>?", (drive, stamp))
             check_cancelled()
+        self._published_stamp = stamp
+        self._published_result = result
+        self._usage_cache = {}
         if on_metadata_ready:
             on_metadata_ready()
-        if not index_content:
-            return
-        evidence = ScanEvidence(result)
-        deadline = time.monotonic() + content_seconds
-        # ponytail: bounded local text excerpts, not a whole-drive content audit.
-        # Further content work is requested explicitly through search_content.
+
+    def extension_usage(self, result, scope, limit):
+        """Only aggregate a completed, matching metadata revision."""
+        if not result.sizes_complete or getattr(self, '_published_result', None) is not result:
+            return None
+        stamp, cache = self._published_stamp, self._usage_cache
         with self._connect() as conn:
-            for record in result.records.values():
-                if time.monotonic() >= deadline or cancelled and cancelled():
-                    break
-                path = result.path_for(record.frn)
-                extension = ntpath.splitext(record.name)[1].casefold()
-                if record.is_directory or not path or not self._safe_for_content_index(path,extension,bool(record.attributes & (0x400|0x1000|0x400000))):
-                    continue
-                if include_paths and not any(evidence.within(path,p) for p in include_paths):
-                    continue
-                if any(evidence.within(path,p) for p in exclude_paths):
-                    continue
-                row = conn.execute('SELECT content_indexed,indexed_at FROM files WHERE path=?',(path,)).fetchone()
-                if row is None or row[1] != stamp or row[0]:
-                    continue
-                excerpt = evidence._read_excerpt(record,limit=self.max_content_bytes)
-                if excerpt.get('status') == 'text':
-                    if cancelled and cancelled():
-                        break
-                    if not conn.in_transaction:
-                        conn.execute("BEGIN IMMEDIATE")
-                    revision = conn.execute("SELECT indexed_at FROM files WHERE path=?", (path,)).fetchone()
-                    if revision is None or revision[0] != stamp:
-                        break
-                    self._replace_content(conn,path,excerpt['text'])
-                    conn.execute('UPDATE files SET content_indexed=1 WHERE path=?',(path,))
+            revision = conn.execute("SELECT indexed_at FROM files WHERE scan_drive=? LIMIT 1",
+                                    (result.volume.drive.upper(),)).fetchone()
+            if not revision or revision[0] != stamp:
+                return None
+            key = ntpath.normcase(ntpath.normpath(scope))
+            if key not in cache:
+                clauses, params = self.metadata_conditions(scope=scope, kind='file')
+                rows = conn.execute(
+                    "SELECT extension, sum(allocated_bytes), count(*), count(*)-count(allocated_bytes) "
+                    "FROM files WHERE " + " AND ".join(clauses) +
+                    " GROUP BY extension ORDER BY sum(allocated_bytes) DESC, extension", params)
+                if len(cache) >= 16:
+                    cache.clear()
+                cache[key] = tuple(rows)
+            data = cache[key]
+        return ([dict(extension=ext, allocated_bytes=size, file_count=count)
+                 for ext, size, count, _ in data[:limit] if size is not None],
+                sum(row[3] for row in data))
 
     def exact_names(self, name, drive, *, folders_only=False, limit=None):
         self.ensure_schema()
@@ -370,72 +305,9 @@ class DriveIndex:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def content_candidates(self,scope: str,limit: int=64) -> list[str]:
-        self.ensure_schema()
-        extensions=sorted(_APPROVED_TEXT_EXTENSIONS)
-        prefix=ntpath.normpath(scope).rstrip('\\').casefold()+'\\'
-        with self._connect() as conn:
-            rows=conn.execute('SELECT path FROM files WHERE is_directory=0 AND logical_bytes BETWEEN 1 AND ? '
-                'AND instr(casefold(path),?)=1 AND extension IN ('+','.join('?' for _ in extensions)+') '
-                'ORDER BY content_indexed,logical_bytes,path LIMIT ?',
-                [self.max_content_bytes,prefix,*extensions,limit]).fetchall()
-        return [row[0] for row in rows]
-
     def search_content(self, query: str, *, scope: str | None = None, limit: int = 10) -> list[dict]:
-        self.ensure_schema()
-        term = query.strip()
-        if not term:
-            return []
-        with self._connect() as conn:
-            try:
-                if scope:
-                    rows = conn.execute(
-                        """
-                        SELECT c.path, c.chunk_index, c.snippet
-                        FROM content_chunks c
-                        JOIN content_fts f ON f.rowid = c.rowid
-                        WHERE f.snippet MATCH ? AND instr(casefold(c.path), ?) = 1
-                        ORDER BY c.path, c.chunk_index
-                        LIMIT ?
-                        """,
-                        (term, ntpath.normpath(scope).rstrip("\\").casefold() + "\\", max(1, min(limit, 50))),
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        """
-                        SELECT c.path, c.chunk_index, c.snippet
-                        FROM content_chunks c
-                        JOIN content_fts f ON f.rowid = c.rowid
-                        WHERE f.snippet MATCH ?
-                        ORDER BY c.path, c.chunk_index
-                        LIMIT ?
-                        """,
-                        (term, max(1, min(limit, 50))),
-                    ).fetchall()
-            except sqlite3.OperationalError:
-                if scope:
-                    rows = conn.execute(
-                        """
-                        SELECT path, chunk_index, snippet
-                        FROM content_chunks
-                        WHERE snippet LIKE ? AND instr(casefold(path), ?) = 1
-                        ORDER BY path, chunk_index
-                        LIMIT ?
-                        """,
-                        (f"%{term}%", ntpath.normpath(scope).rstrip("\\").casefold() + "\\", max(1, min(limit, 50))),
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        """
-                        SELECT path, chunk_index, snippet
-                        FROM content_chunks
-                        WHERE snippet LIKE ?
-                        ORDER BY path, chunk_index
-                        LIMIT ?
-                        """,
-                        (f"%{term}%", max(1, min(limit, 50))),
-                    ).fetchall()
-        return [dict(row) for row in rows]
+        """Compatibility for callers of the discontinued file-content search."""
+        return []
 
     def list_children(self, path: str, *, limit: int = 25) -> list[dict]:
         self.ensure_schema()
@@ -509,17 +381,13 @@ class DriveIndex:
 
     def retrieve_context(self, query: str, *, scope: str | None = None, limit: int = 8) -> dict:
         names = self.search_names(query, scope=scope, limit=limit)
-        content = self.search_content(query, scope=scope, limit=limit)
         citations = [
             {"path": item["path"], "source": "name_search"}
             for item in names
-        ] + [
-            {"path": item["path"], "source": "content_search", "snippet": item.get("snippet", "")[:180]}
-            for item in content
         ]
         return {
             "items": names,
-            "content_matches": content,
+            "content_matches": [],
             "citations": citations[: max(1, min(limit, 20))],
         }
 

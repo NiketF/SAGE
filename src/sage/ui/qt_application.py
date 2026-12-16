@@ -16,7 +16,7 @@ from shiboken6 import delete, isValid
 from PySide6.QtCore import QAbstractItemModel, QModelIndex, QPoint, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QGuiApplication, QKeySequence, QPainter, QPalette, QPen, QShortcut, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog,
+    QApplication, QComboBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QInputDialog,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSplitter, QStackedWidget,
     QSizePolicy, QStyle, QTextBrowser, QTextEdit, QTreeView, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
@@ -714,6 +714,22 @@ class Chat(QWidget):
         self.transcript.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.transcript.customContextMenuRequested.connect(self._transcript_menu)
         conversation.addWidget(self.transcript, 1)
+        self._checks = Button("Checks")
+        self._checks.setCheckable(True)
+        self._checks.hide()
+        self._check_labels = plain_label()
+        self._check_labels.setWordWrap(True)
+        self._check_labels.hide()
+        self._checks.toggled.connect(self._check_labels.setVisible)
+        conversation.addWidget(self._checks)
+        conversation.addWidget(self._check_labels)
+        self._check_history = []
+        self._prompt_pills = QWidget(surface)
+        self._prompt_layout = QGridLayout(self._prompt_pills)
+        self._prompt_layout.setContentsMargins(12, 4, 12, 4)
+        self._prompt_layout.setSpacing(4)
+        conversation.addWidget(self._prompt_pills)
+        self._prompt_pills.hide()
         footer = QWidget(surface)
         footer.setObjectName("chatFooter")
         conversation.addWidget(footer)
@@ -806,7 +822,36 @@ class Chat(QWidget):
     def clear_selected_item(self):
         self.set_selected_item(None)
 
-    def submit(self, prompt=None, workflow="auto"):
+    def set_scan_prompts(self, *, conversation):
+        while self._prompt_layout.count():
+            self._prompt_layout.takeAt(0).widget().deleteLater()
+        self._prompt_pills.hide()
+        if conversation is None or conversation.evidence is None:
+            return
+        result = conversation.result
+        folders = [frn for frn in result.children.get(result.root_frn, ())
+                   if frn in result.directory_sizes and result.directory_sizes[frn][1] > 0
+                   and frn not in result.unresolved_frns and frn in result.records
+                   and not result.records[frn].attributes & 0x400]
+        folders.sort(key=lambda frn: (-result.directory_sizes[frn][1], result.records[frn].name.casefold()))
+        templates = ('What can I delete in {}?', 'Which items in {} can I safely remove?')
+        for row, frn in enumerate(folders[:3]):
+            path = result.path_for(frn)
+            if path is None:
+                continue
+            name = result.records[frn].name
+            for column, template in enumerate(templates):
+                prompt = template.format(f'"{path}"')
+                display_name = name if len(name) < 19 else name[:16] + '…'
+                button = Button(template.format(display_name))
+                button.setAccessibleName(template.format(name))
+                button.clicked.connect(lambda _checked=False, value=prompt:
+                                       self.submit(value, use_selection=False))
+                self._prompt_layout.addWidget(button, row, column)
+                button.setToolTip(f'{path} · {format_bytes(result.directory_sizes[frn][1])}')
+        self._prompt_pills.setVisible(self._prompt_layout.count() > 0 and self._reply_start is None)
+
+    def submit(self, prompt=None, workflow="auto", *, use_selection=True):
         if not self.send.isEnabled():
             return
         typed = prompt is None
@@ -822,7 +867,10 @@ class Chat(QWidget):
         self.request_workflow = workflow
         self.jump_latest()
         self.write("You", f"> {quote}\n\n{prompt}" if quote else prompt)
-        response = self.window._answer(prompt, quote)
+        if use_selection:
+            response = self.window._answer(prompt, quote)
+        else:
+            response = self.window._answer(prompt, quote, use_selection=False)
         if response:
             self.write("SAGE", response)
 
@@ -889,6 +937,11 @@ class Chat(QWidget):
                      "Select Start AI to load the model." if state == "Unloaded" else
                      "Local AI is unavailable.")
         self._phase = phase
+        if self._reply_start is not None and (not self._check_history or phase != self._check_history[-1]):
+            self._check_history.append(phase)
+            self._checks.setText(phase if not self._checks.isChecked() else 'Hide checks')
+            self._check_labels.setText('\n'.join(self._check_history))
+            self._checks.show()
         if self._reply_start is not None and not self._reply_has_text:
             self._insert(f"*{phase}*", replace=True, formatted=True)
 
@@ -915,6 +968,9 @@ class Chat(QWidget):
     def begin_reply(self, facts_provider=None):
         self.set_reply_context(None, [])
         self._notices = []
+        self._prompt_pills.hide()
+        self._check_history.clear()
+        self._checks.setChecked(False)
         self._reply_has_text = False
         self._reply_start = self._insert("\n\n**SAGE**\n", formatted=True)
         self._buffer.clear()
@@ -964,6 +1020,9 @@ class Chat(QWidget):
         self.assess.setEnabled(True)
         self.stop_button.setEnabled(False)
         self.stop_button.hide()
+        self._prompt_pills.setVisible(self._prompt_layout.count() > 0)
+        self._checks.setText('Reply checks')
+        self._checks.setChecked(False)
         self.set_status("Ready for your question.")
 
     def _button(self, layout, label, callback):

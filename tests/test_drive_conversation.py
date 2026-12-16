@@ -87,12 +87,10 @@ class ConversationScopeTests(unittest.TestCase):
 
 
 class IndexTests(unittest.TestCase):
-    def test_removed_paths_and_changed_content_are_not_retained(self):
+    def test_removed_metadata_is_not_retained(self):
         with tempfile.TemporaryDirectory() as tmp:
             index=DriveIndex(str(Path(tmp)/'index.sqlite3'))
-            with patch.object(ScanEvidence,'_read_excerpt',return_value={'status':'text','text':'old project setting'}):
-                index.update_scan(scan({'old.txt':10,'current.txt':10}))
-            self.assertTrue(index.search_content('setting'))
+            index.update_scan(scan({'old.txt':10,'current.txt':10}))
             result=scan({'current.txt':20})
             result.records[6].modified=200
             index.update_scan(result,index_content=False)
@@ -120,23 +118,13 @@ class IndexTests(unittest.TestCase):
             rows=index.search_metadata(scope='E:\\ÜBER',query='RÉSUMÉ')
             self.assertEqual(len(rows),1)
 
-    def test_repeated_scan_reuses_unchanged_text(self):
+    def test_scan_index_ignores_legacy_content_flags(self):
         with tempfile.TemporaryDirectory() as tmp:
             index=DriveIndex(str(Path(tmp)/'index.sqlite3'))
-            result=scan({'file.txt':10})
-            with patch.object(ScanEvidence,'_read_excerpt',return_value={'status':'text','text':'configuration'}) as read:
-                index.update_scan(result);index.update_scan(result)
-                self.assertEqual(read.call_count,1)
-
-    def test_content_filters_include_exclude_and_deadline(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            index=DriveIndex(str(Path(tmp)/'index.sqlite3'))
-            result=scan({'Public/a.txt':10,'Private/b.txt':10,'Public/secrets/c.json':10,'Public/tool.exe':10})
-            with patch.object(ScanEvidence,'_read_excerpt',return_value={'status':'text','text':'sample'}) as read:
-                index.update_scan(result,include_paths=(r'E:\Public',),exclude_paths=(r'E:\Public\secrets',))
-                self.assertEqual(read.call_count,1)
-            with patch.object(ScanEvidence,'_read_excerpt',side_effect=AssertionError('No reads after deadline')):
-                index.update_scan(result,content_seconds=0)
+            result=scan({'Public/a.txt':10,'Private/b.txt':10})
+            index.update_scan(result,index_content=True,include_paths=(r'E:\Public',))
+            self.assertEqual(index.search_content('private'), [])
+            self.assertEqual(index.search_names('b.txt')[0]['path'], r'E:\Private\b.txt')
 
     def test_cancelled_metadata_transaction_rolls_back(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -209,8 +197,7 @@ class ToolTests(unittest.TestCase):
         result=scan({'Work/raw/video.mp4':400,'Work/code/src/start.py':30,
                      'Work/code/settings.json':20,'Work/empty/':0,'Other/unrelated.exe':500})
         evidence=ScanEvidence(result)
-        with patch.object(evidence,'_read_excerpt',side_effect=AssertionError('Metadata only')):
-            tree=evidence.tree_summary(r'E:\Work')
+        tree=evidence.tree_summary(r'E:\Work')
         self.assertFalse(tree['partial'])
         self.assertEqual(tree['files_observed'],3)
         self.assertEqual(tree['subfolders_observed'],4)
@@ -262,8 +249,7 @@ class ToolTests(unittest.TestCase):
         result=scan({'Users/Test/AppData/Local/Temp/a.tmp':10},drive='C:')
         registry=ToolRegistry(ScanEvidence(result),None)
         expected=registry.call('cleanup_candidates',{})
-        with patch.object(registry.evidence,'_read_excerpt',return_value={'status':'not_read'}):
-            registry.call('inspect_path',{'path':r'C:\Users\Test\AppData\Local\Temp'})
+        registry.call('inspect_path',{'path':r'C:\Users\Test\AppData\Local\Temp'})
         self.assertEqual(registry.call('cleanup_candidates',{}),expected)
 
     def test_empty_tree_is_evidence_not_a_safety_decision(self):
@@ -315,8 +301,7 @@ class ToolTests(unittest.TestCase):
     def test_selected_files_get_parent_context_without_reading_sibling_contents(self):
         evidence=ScanEvidence(scan({'Game/package.json':10,'Game/assets/icon.png':10}))
         registry=ToolRegistry(evidence,None)
-        with patch.object(evidence,'_read_excerpt',return_value={'status':'not_read'}):
-            item=registry.call('inspect_path',{'path':r'E:\Game\assets\icon.png'})
+        item=registry.call('inspect_path',{'path':r'E:\Game\assets\icon.png'})
         project=next(row for row in item['parent_context'] if row['path']==r'E:\Game')
         self.assertIn('package.json',project['files'])
         self.assertIn('assets',project['folders'])
@@ -339,20 +324,12 @@ class ToolTests(unittest.TestCase):
             self.assertIn('candidates',reply['match_type'])
             self.assertEqual(reply['items'][0]['path'],r'E:\Project\config.json')
 
-    def test_content_search_can_read_relevant_text_beyond_startup_index_budget(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            index=DriveIndex(str(Path(tmp)/'index.sqlite3'))
-            result=scan({'Project/main.py':6000,'Private/passwords.txt':100})
-            index.update_scan(result,index_content=False,exclude_paths=(r'E:\Private',))
-            registry=ToolRegistry(ScanEvidence(result),index)
-            def excerpt(record,**kwargs):
-                self.assertEqual(record.name,'main.py')
-                return {'status':'text','text':'x'*4500+'\nsettings = load("config.json")'}
-            with patch.object(ScanEvidence,'_read_excerpt',side_effect=excerpt):
-                answer=registry.call('find_references',{'query':'config.json','scope':r'E:\Project'})
-            self.assertEqual(answer['items'][0]['path'],r'E:\Project\main.py')
-            self.assertIn('config.json',answer['items'][0]['snippet'])
-            self.assertEqual(answer['items'][0]['source'],'current_text_excerpt')
+    def test_reference_lookup_does_not_search_file_contents(self):
+        result=scan({'Project/main.py':100,'Other/notes.txt':100})
+        registry=ToolRegistry(ScanEvidence(result),None)
+        answer=registry.call('find_references',{'query':'config.json','scope':r'E:\Project'})
+        self.assertEqual(answer['items'], [])
+        self.assertIn('without reading file contents', answer['warning'])
 
 
 class ConversationTests(unittest.TestCase):

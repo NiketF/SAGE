@@ -16,7 +16,7 @@ class CleanupWorkerTests(unittest.TestCase):
             self.assertIsNot(threading.current_thread(),threading.main_thread())
             started.set();release.wait(2)
             return find_cleanup_suggestions(result)
-        conversation=Mock();conversation.cleanup_suggestions.side_effect=calculate
+        conversation=Mock();conversation.verified_scan_caches.side_effect=calculate
         app=SimpleNamespace(_result=result,_generation=1,_conversation=conversation,_assistant=Mock(),
             _events=queue.SimpleQueue(),tree_panel=Mock(),progress_bar=Mock(),progress_phase=Mock(),
             progress_detail=Mock(),assistant_panel=Mock(),status_var=Mock(),_update_drive_info=lambda:None,
@@ -34,7 +34,7 @@ class CleanupWorkerTests(unittest.TestCase):
         def suggestions():
             worker_threads.append(threading.current_thread().name)
             return find_cleanup_suggestions(result)
-        conversation=SimpleNamespace(cleanup_suggestions=suggestions)
+        conversation=SimpleNamespace(verified_scan_caches=suggestions)
         app=SimpleNamespace(_events=queue.SimpleQueue())
         worker=threading.Thread(target=SageApplication._cleanup_worker,
             args=(app,3,result,conversation),name='test-cleanup')
@@ -57,7 +57,7 @@ class CleanupWorkerTests(unittest.TestCase):
         panel.add_cleanup_actions.assert_not_called()
         SageApplication._cleanup_finished(app,result,conversation,suggestions,1.0)
         panel.add_cleanup_actions.assert_called_once_with(suggestions,delete)
-        conversation.remember_suggestions.assert_called_once_with(suggestions)
+        conversation.remember_suggestions.assert_not_called()
 
     def test_completion_waits_for_streaming_answer(self):
         result=cleanup_scan();conversation=Mock();panel=Mock();scheduled=[]
@@ -68,7 +68,7 @@ class CleanupWorkerTests(unittest.TestCase):
         panel.write.assert_not_called()
 
     def test_worker_reports_failure_without_ui_access(self):
-        conversation=Mock();conversation.cleanup_suggestions.side_effect=ValueError('failed')
+        conversation=Mock();conversation.verified_scan_caches.side_effect=ValueError('failed')
         app=SimpleNamespace(_events=queue.SimpleQueue());result=object()
         SageApplication._cleanup_worker(app,4,result,conversation)
         event=app._events.get_nowait()

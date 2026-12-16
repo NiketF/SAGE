@@ -1,4 +1,4 @@
-"""Local, persistent hybrid retrieval over metadata and already-approved text."""
+"""Local, persistent hybrid retrieval over scan metadata."""
 from __future__ import annotations
 
 import hashlib
@@ -23,7 +23,7 @@ from .local_database import FILE_CATEGORIES, category_extensions
 
 MODEL='all-minilm:22m'
 DIMENSIONS=384
-PROFILE='metadata-approved-text-v2'
+PROFILE='scan-metadata-only-v3'
 
 
 def vector_extension():
@@ -208,7 +208,7 @@ class SemanticIndex:
         for key in FILE_CATEGORIES:
             for suffix in dict.fromkeys(category_extensions(key)):
                 formats.setdefault(suffix, []).append(key.replace('_', ' '))
-        def describe(record,path,snippets_by_path):
+        def describe(record,path):
             extension=ntpath.splitext(record.name)[1].casefold()
             families=formats.get(extension, ())
             parts=[f"Name: {record.name}",f"Path and hierarchy: {path[:2000]}",
@@ -219,9 +219,6 @@ class SemanticIndex:
                 children=result.children.get(record.frn,())
                 names=[result.records[n].name for n in children[:12] if n in result.records]
                 parts.append(f"Observed direct children (sample of {len(children)}): "+'; '.join(names)[:1000])
-            if not record.is_directory and self.index._safe_for_content_index(path,extension,link):
-                snippets=snippets_by_path.get(path,())
-                if snippets:parts.insert(1,'Existing approved text excerpts: '+'\n'.join(snippets)[:1200])
             return '\n'.join(parts)[:2200]
         batch=[]
         last_progress=0.0
@@ -243,17 +240,11 @@ class SemanticIndex:
             started=time.perf_counter()
             paths=[path for _,path in records]
             placeholders=','.join('?' for _ in paths)
-            snippets={}
             with self.index._connect() as conn:
                 previous={row['path']:row for row in conn.execute(
                     'SELECT path,id,fingerprint FROM semantic_docs WHERE path IN ('+placeholders+')',paths)}
-                for row in conn.execute('SELECT path,snippet FROM content_chunks WHERE path IN ('
-                        +placeholders+') ORDER BY path,chunk_index',paths):
-                    parts=snippets.setdefault(row['path'],[])
-                    if len(parts)<3:
-                        parts.append(row['snippet'])
             for record,path in records:
-                description=describe(record,path,snippets)
+                description=describe(record,path)
                 identity=previous.get(path)
                 fingerprint=hashlib.sha256((profile+'\0'+description+'\0'+str((record.modified,record.logical_size,record.attributes))).encode()).hexdigest()
                 if identity and identity['fingerprint']==fingerprint:
@@ -281,7 +272,7 @@ class SemanticIndex:
             self.build_metrics['embedded']+=len(changed)
             self.build_metrics['reused']+=len(reuse)
             done+=len(records)
-            self.state={'state':'paused' if self.paused.is_set() else 'building','indexed':done,'total':total,'message':f'Semantic index: {done:,}/{total:,} items · metadata + approved text'}
+            self.state={'state':'paused' if self.paused.is_set() else 'building','indexed':done,'total':total,'message':f'Semantic index: {done:,}/{total:,} items · metadata only'}
             now=time.monotonic()
             if now-last_progress>=.25:
                 progress(dict(self.state))
@@ -299,7 +290,7 @@ class SemanticIndex:
             stale=conn.execute('SELECT id FROM semantic_docs WHERE drive=? AND source_stamp<>?',(drive,stamp)).fetchall()
             conn.executemany('DELETE FROM semantic_vectors WHERE rowid=?',[(row[0],) for row in stale])
             conn.execute('DELETE FROM semantic_docs WHERE drive=? AND source_stamp<>?',(drive,stamp))
-        self.state={'state':'ready','indexed':done,'total':total,'message':f'Semantic search ready: {done:,} items · metadata + approved text'}
+        self.state={'state':'ready','indexed':done,'total':total,'message':f'Semantic search ready: {done:,} items · metadata only'}
         progress(dict(self.state))
 
     def keyword_preview(self, query, *, scope, limit=8, offset=0, reason, **filters):
@@ -345,16 +336,6 @@ class SemanticIndex:
                                 break
                         if len(candidates) >= 64:
                             break
-                    conn.create_function('approved_preview_path', 1, lambda path:
-                        self.index._safe_for_content_index(path, ntpath.splitext(path)[1].casefold(), False),
-                        deterministic=True)
-                    rows = conn.execute(
-                        'SELECT f.path,f.name,f.is_directory,f.logical_bytes,f.allocated_bytes,f.modified_time '
-                        'FROM content_fts JOIN content_chunks c ON c.rowid=content_fts.rowid '
-                        'JOIN (SELECT * FROM files WHERE ' + predicate + ') f ON f.path=c.path '
-                        'WHERE content_fts.snippet MATCH ? AND approved_preview_path(f.path) LIMIT 64', [*args, terms])
-                    for row in rows:
-                        candidates.setdefault(row['path'], {**dict(row), 'text_keyword':True})
             except sqlite3.OperationalError as exc:
                 if getattr(exc, 'sqlite_errorcode', None) != sqlite3.SQLITE_INTERRUPT:
                     raise
@@ -366,7 +347,7 @@ class SemanticIndex:
         end = offset+limit
         return {'items':rows[offset:end], 'candidates':rows, 'offset':offset,
                 'next_offset':end if end < len(rows) else None, 'keyword_only':True,
-                'coverage':reason + ' This preview matches names, folder paths, and approved text keywords.'}
+                'coverage':reason + ' This preview matches names and folder paths.'}
 
     @staticmethod
     def _order_candidates(candidates, order):
@@ -437,12 +418,11 @@ class SemanticIndex:
             ranked=sorted(scored,key=lambda n:(-scored[n],n))[:64]
             candidates=[]
             for identity in ranked:
-                row=conn.execute('SELECT f.path,f.name,f.is_directory,f.logical_bytes,f.allocated_bytes,f.modified_time,d.description FROM semantic_docs d JOIN files f ON f.path=d.path AND f.indexed_at=d.source_stamp WHERE d.id=?',(identity,)).fetchone()
+                row=conn.execute('SELECT f.path,f.name,f.is_directory,f.logical_bytes,f.allocated_bytes,f.modified_time FROM semantic_docs d JOIN files f ON f.path=d.path AND f.indexed_at=d.source_stamp WHERE d.id=?',(identity,)).fetchone()
                 if row:
-                    data=dict(row);description=data.pop('description')
-                    snippet=description.partition('Existing approved text excerpts: ')[2].split('\nPath and hierarchy:',1)[0][:600]
+                    data=dict(row)
                     candidates.append({**data,'similarity':similarities.get(identity),'match_sources':sources[identity],
-                        'snippet':snippet,'semantic_basis':'metadata + existing approved text' if snippet else 'metadata only'})
+                        'semantic_basis':'metadata only'})
             self._order_candidates(candidates, order)
             conn.set_progress_handler(None,0)
         end=offset+limit
@@ -451,5 +431,5 @@ class SemanticIndex:
                     if state.get('state') != 'ready' else '')
         return {'items':candidates[offset:end],'candidates':candidates,'offset':offset,
                 'next_offset':end if end<len(candidates) else None,
-                'coverage':coverage+'Matches use filenames, hierarchy and existing approved text.',
+                'coverage':coverage+'Matches use filenames and hierarchy.',
                 'order':order or 'hybrid relevance'}

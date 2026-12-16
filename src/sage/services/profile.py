@@ -277,11 +277,10 @@ class ItemProfiler:
             profile["known_location"] = known
         owner, contained = self.owner(path)
         if owner:
-            profile["installed_app"] = {key: value for key, value in owner.items() if value}
+            profile["installed_app"] = {key: value for key, value in owner.items() if value and key != "uninstall_string"}
         if contained:
             profile["apps_installed_inside"] = contained
         names = {}
-        executables = []
         for child_frn in self.result.children.get(frn, ()):
             child = self.result.records.get(child_frn)
             if child is None:
@@ -290,22 +289,9 @@ class ItemProfiler:
             marker = _MARKERS.get(folded) or _MARKER_SUFFIXES.get(ntpath.splitext(folded)[1])
             if marker:
                 names.setdefault(marker, child.name)
-            if not child.is_directory and folded.endswith(".exe") and not folded.startswith("unins"):
-                executables.append(child)
         if names:
             profile["markers"] = [f"{marker} ({name})" for marker, name in names.items()]
-        main = max(executables, key=lambda child: child.allocated_size) if executables else (
-            record if record.name.casefold().endswith((".exe", ".dll")) else None)
-        if main is not None:
-            main_path = path if main is record else ntpath.join(path, main.name)
-            details = version_info(main_path)
-            if details:
-                profile["program"] = {"file": main_path, **details}
         if record.is_directory:
             profile["contents"] = self._subtree(frn)
-        else:
-            source = download_source(path)
-            if source:
-                profile["downloaded_from"] = source
         self._cache[frn] = profile
         return profile

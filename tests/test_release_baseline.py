@@ -40,7 +40,6 @@ class ReleaseBaselineTests(unittest.TestCase):
         self.enterContext(patch('sage.services.tool_registry.registered_service_images', return_value=([], True)))
         self.enterContext(patch.object(ScanEvidence, '_installed_applications', return_value=[]))
         self.enterContext(patch('sage.platform.windows.drives.get_disk_space', return_value=(1024 * MIB, 512 * MIB, 512 * MIB)))
-        self.enterContext(patch.object(ScanEvidence, '_read_excerpt', return_value={'status': 'not_read'}))
 
         result = scan({
             'Windows/SoftwareDistribution/Download/update.bin': 100 * MIB,

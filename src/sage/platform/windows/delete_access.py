@@ -250,7 +250,7 @@ def package_roots(deadline: float) -> list[dict]:
             if not isinstance(folder, str) or not os.path.isabs(folder):
                 continue
             title = display if isinstance(display, str) and display and not display.startswith("@") else ntpath.basename(folder)
-            roots.append({"name": title or name, "location": ntpath.normpath(folder), "kind": "package"})
+            roots.append({"name": title or name, "location": ntpath.normpath(folder), "kind": "package", "full_name": name})
     return roots
 
 
@@ -317,3 +317,54 @@ def _protected_file(path: str) -> bool:
     sfc.SfcIsFileProtected.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR]
     sfc.SfcIsFileProtected.restype = wintypes.BOOL
     return bool(sfc.SfcIsFileProtected(None, path))
+
+
+def registered_service_configurations():
+    """Enrich normalized payloads with the Windows service dependency graph."""
+    images, complete = registered_service_images(with_types=True)
+    if os.name != "nt":
+        return [], False
+    import winreg
+    payloads = {}
+    for path, name, _ in images:
+        if ntpath.isabs(path):
+            payloads.setdefault(name.casefold(), []).append(path)
+
+    def read(key, name, default):
+        try:
+            return winreg.QueryValueEx(key, name)[0]
+        except FileNotFoundError:
+            return default
+
+    rows = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services") as services:
+            for index in range(winreg.QueryInfoKey(services)[0]):
+                name = winreg.EnumKey(services, index)
+                try:
+                    with winreg.OpenKey(services, name) as key:
+                        kind = read(key, "Type", 0)
+                        group = read(key, "Group", "")
+                        dependencies = read(key, "DependOnService", [])
+                        groups = read(key, "DependOnGroup", [])
+                    if not isinstance(kind, int) or not isinstance(group, str):
+                        complete = False
+                        continue
+                    if not all(isinstance(values, list) and all(isinstance(v, str) for v in values)
+                               for values in (dependencies, groups)):
+                        complete = False
+                        continue
+                except OSError:
+                    complete = False
+                    continue
+                if not kind:
+                    continue
+                paths = tuple(dict.fromkeys(payloads.get(name.casefold(), ())))
+                rows.append({"name": name, "images": paths, "driver": bool(kind & 3),
+                             "group": group.casefold(), "unreadable_payload": not paths,
+                             "dependencies": tuple(v.casefold() for v in dependencies if not v.startswith("+")),
+                             "groups": tuple(v.lstrip("+").casefold() for v in
+                                             [*groups, *(v for v in dependencies if v.startswith("+"))])})
+    except OSError:
+        complete = False
+    return rows, complete

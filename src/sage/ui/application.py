@@ -18,7 +18,7 @@ from ..models import ScanResult, VolumeInfo
 from ..platform.windows.drives import get_disk_space, list_ntfs_volumes
 from ..platform.windows.file_operations import delete_permanently, empty_recycle_bin, shell_file_operation, show_properties
 from ..services.scan_changes import observe_paths, ScanChanges
-from ..services.cleanup import CleanupSuggestion, check_live_cache, cleanup_report, direct_cache_allowed
+from ..services.cleanup import CleanupSuggestion, check_live_cache, direct_cache_allowed
 from ..services.evidence import EvidenceAssistant, format_bytes
 from ..services.local_ai import OllamaClient
 from ..services.conversation import DriveAssistant as ConversationAssistant
@@ -408,7 +408,8 @@ class SageController:
                             self.assistant_panel.add_cleanup_actions(suggestions, self._delete_suggestion, show_details=False)
                         else:
                             self.assistant_panel.add_cleanup_actions(suggestions, self._delete_suggestion)
-                        self._conversation.remember_suggestions(event[4])
+                        if not inventory:
+                            self._conversation.remember_suggestions(suggestions)
                     if len(event) > 5 and event[5]:
                         self.assistant_panel.add_open_buttons(event[5], self._open_settings)
                 elif kind == "assistant_token":
@@ -473,6 +474,8 @@ class SageController:
         if timings is not None:
             timings['tree_insert_seconds'] = time.monotonic() - tree_started
         self.assistant_panel.set_selected_item(None)
+        if hasattr(self.assistant_panel, "set_scan_prompts"):
+            self.assistant_panel.set_scan_prompts(conversation=None)
         self._update_drive_info()
         self.assistant_panel.write("SAGE", self._assistant.scan_summary())
         self.progress_bar.stop()
@@ -509,7 +512,9 @@ class SageController:
         generation = self._generation
         self._conversation.start_indexing(
             on_progress=lambda current,total: self._events.put(("index_progress",generation,current,total)),
+            on_semantic_progress=lambda state: self._events.put(("semantic_progress", generation, state)),
             sizes_ready=sizes_ready,
+            build_similarity=True,
             on_error=lambda error: self._events.put(("index_error",generation,error)),
         )
 
@@ -545,7 +550,9 @@ class SageController:
         self.progress_bar.start(12)
         self.progress_phase.set("Finishing file search")
         self.progress_detail.set("Saving scan measurements…")
-        self.assistant_panel.semantic_text.set("Similarity search runs when requested.")
+        self.assistant_panel.semantic_text.set("Preparing similarity search from scan metadata…")
+        if hasattr(self.assistant_panel, "set_scan_prompts"):
+            self.assistant_panel.set_scan_prompts(conversation=self._conversation)
         self._update_drive_info()
         self.assistant_panel.write("SAGE", self._assistant.size_summary())
         if self._conversation.index_status == 'not started':
@@ -575,7 +582,7 @@ class SageController:
     def _cleanup_worker(self, generation, result, conversation):
         started = time.monotonic()
         try:
-            suggestions = conversation.cleanup_suggestions()
+            suggestions = conversation.verified_scan_caches()
             self._events.put(('cleanup_done', generation, result, conversation, suggestions,
                               time.monotonic() - started))
         except Exception as exc:
@@ -592,31 +599,9 @@ class SageController:
         if isinstance(changes, ScanChanges):
             suggestions = [s for s in suggestions if not changes.affected(s.path)]
         buttons_started = time.monotonic()
-        self.assistant_panel.write('SAGE', cleanup_report(result, suggestions))
-        panel = self.assistant_panel
-        if suggestions and hasattr(type(panel), 'show_cleanup_explanation'):
-            panel.add_cleanup_actions(suggestions, self._delete_suggestion, track_explanations=True)
-            generation = self._generation
-            client = OllamaClient(model=conversation.client.model)
-            self._cleanup_explanation_client = client
-            rows = [{'path': item.path, 'name': item.title, 'cleanup_reason': item.reason,
-                     'contents_only': item.contents_only}
-                    for item in suggestions]
-            for item, row in zip(suggestions, rows):
-                if direct_cache_allowed(item):
-                    row.update(verdict='Removable with conditions',
-                               review_route='Clear only the recognized browser cache contents.')
-
-            def explain():
-                if client.runtime_state() == 'Online':
-                    conversation.explain_suggestions(
-                        rows, client=client, on_explanation=lambda path, prose:
-                        self._events.put(('cleanup_explanation', generation, path, prose)), timeout=180)
-
-            threading.Thread(target=explain, daemon=True, name='sage-cleanup-explanations').start()
-        else:
-            panel.add_cleanup_actions(suggestions, self._delete_suggestion)
-        conversation.remember_suggestions(suggestions)
+        if suggestions:
+            self.assistant_panel.write('SAGE', 'Verified caches, largest first. Clearing a cache permanently removes its temporary files. The owning app may download or rebuild them.')
+            self.assistant_panel.add_cleanup_actions(suggestions, self._delete_suggestion)
         pending = getattr(self, '_scan_timings', None)
         if pending and pending[0] == self._generation:
             button_seconds = time.monotonic() - buttons_started
@@ -693,7 +678,7 @@ class SageController:
         self._conversation.cancel_reply()
 
 
-    def _answer(self, question: str, quoted: str = "") -> str | None:
+    def _answer(self, question: str, quoted: str = "", *, use_selection=True) -> str | None:
         conversation = self._conversation
         if self._file_operation_running:
             return "Wait for the current Windows operation to finish, then ask again."
@@ -708,7 +693,7 @@ class SageController:
         request_id = self._assistant_request_id
         generation = self._generation
         workflow=self.assistant_panel.request_workflow
-        active_item = self.assistant_panel.get_selected_item()
+        active_item = self.assistant_panel.get_selected_item() if use_selection else None
         selected_paths = (active_item,) if active_item else ()
         result = self._result
         self.assistant_panel.begin_reply(facts_provider=lambda: self._current_wait_facts(result, question))
