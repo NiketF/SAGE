@@ -76,3 +76,27 @@ class CleanupWorkerTests(unittest.TestCase):
         self.assertIsInstance(event[4],ValueError)
 
 if __name__=='__main__':unittest.main()
+
+
+class PermanentSelectionTests(unittest.TestCase):
+    def test_confirmation_passes_exact_paths_to_the_permanent_operation(self):
+        from sage.ui.application import SageController
+
+        controller = Mock()
+        controller._file_operation_running = False
+        paths = [r'E:\Projects\sample.txt']
+        controller._selected_paths.return_value = paths
+        controller._messages.askyesno.side_effect = [False, True]
+        observed = {paths[0]: (1, 2, False)}
+        with patch('sage.ui.application.observe_paths', return_value=observed) as observe, \
+             patch('sage.ui.application.shell_file_operation', return_value=True) as shell:
+            SageController._permanent_delete_selection(controller)
+            controller._run_file_operation.assert_not_called()
+            SageController._permanent_delete_selection(controller)
+            args, kwargs = controller._run_file_operation.call_args
+            self.assertEqual(args, ('permanent delete', paths))
+            self.assertTrue(kwargs['operation']())
+            shell.assert_called_once_with('permanent delete', paths, owner_hwnd=controller.winfo_id())
+            observe.return_value = {paths[0]: (1, 3, False)}
+            with self.assertRaises(PermissionError):
+                kwargs['operation']()

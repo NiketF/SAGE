@@ -124,6 +124,51 @@ class QtRuntimeTests(unittest.TestCase):
         panel.window._reveal_path.assert_called_once_with(path)
         open_target.assert_not_called()
 
+    def test_tree_defaults_to_measured_space_in_descending_order(self):
+        from sage.ui.qt_application import FileTree
+        from test_removal_inventory import scan
+
+        app = QApplication.instance() or QApplication([])
+        tree = FileTree(None)
+        result = scan({"Folder/small.dat": 20, "big.dat": 80})
+        tree.show_result(result)
+        root = tree.files.index(0, 0)
+        if tree.files.canFetchMore(root):
+            tree.files.fetchMore(root)
+        self.assertEqual(tree.files.index(0, 0, root).data(), "big.dat")
+
+    def test_scan_cleanup_is_inline_ranked_and_clears_stale_actions(self):
+        from sage.ui.qt_application import QApplication, Chat
+        from sage.services.cleanup import CleanupSuggestion
+        from unittest.mock import Mock
+        from PySide6.QtWidgets import QWidget
+
+        app = QApplication.instance() or QApplication([])
+        from PySide6.QtCore import QUrl
+        from types import SimpleNamespace
+
+        class Window(QWidget):
+            _conversation = None
+            _messages = Mock()
+            tree_panel = SimpleNamespace(changes=SimpleNamespace(affected=lambda path: False))
+            _warm_ai = _cancel_answer = _path_suggestions = lambda *args: None
+
+        window = Window()
+        panel = Chat(window)
+        chosen = Mock()
+        small = CleanupSuggestion(r'C:\Small', 'Small cache', 'Temporary', 20, action='review_cache')
+        large = CleanupSuggestion(r'C:\Large', 'Large cache', 'Temporary', 50)
+        panel.show_scan_caches([small, large], chosen)
+        text = panel.transcript.toPlainText()
+        self.assertLess(text.index('Large cache'), text.index('Small cache'))
+        direct, review = list(panel._chat_actions)
+        panel._activate_chat_action(QUrl(direct))
+        panel._activate_chat_action(QUrl(review))
+        chosen.assert_called_once_with(large)
+        window._messages.showinfo.assert_called_once()
+        panel.clear_scan_actions()
+        self.assertFalse(panel._chat_actions)
+
     def test_browser_cache_action_uses_confirmation_callback_for_exact_suggestion(self):
         from sage.services.cleanup import CleanupSuggestion
         from sage.ui.qt_application import Chat
@@ -152,20 +197,299 @@ class QtRuntimeTests(unittest.TestCase):
                 chat = window.assistant_panel
                 conversation = DriveAssistant(scan({'Large/a': 50, 'Small/b': 8, 'Middle/c': 20}))
                 chat.set_scan_prompts(conversation=conversation)
-                buttons = [chat._prompt_layout.itemAt(index).widget() for index in range(6)]
+                self.assertEqual(chat._prompt_layout.count(), 3)
+                buttons = [chat._prompt_layout.itemAt(index).widget() for index in range(3)]
                 self.assertEqual([button.toolTip().split(' · ')[0] for button in buttons],
-                                 [r'E:\Large', r'E:\Large', r'E:\Middle', r'E:\Middle', r'E:\Small', r'E:\Small'])
+                                 [r'E:\Large', r'E:\Middle', r'E:\Small'])
                 chat.set_selected_item(r'E:\Small')
                 with patch.object(window, '_answer', return_value='') as answer:
                     buttons[0].click()
                 answer.assert_called_once_with('What can I delete in "E:\Large"?', '', use_selection=False)
                 self.assertEqual(chat.request_workflow, 'auto')
                 self.assertEqual(chat.get_selected_item(), r'E:\Small')
+                before = {button.toolTip() for button in buttons}
+                chat.finish_reply('')
+                self.assertEqual(chat._prompt_layout.count(), 3)
+                after = {chat._prompt_layout.itemAt(i).widget().toolTip() for i in range(3)}
+                self.assertFalse(before & after)
                 with patch.object(window._conversation, 'start_indexing', new_callable=Mock) as start_indexing:
                     window._begin_file_index()
                 self.assertTrue(start_indexing.call_args.kwargs['build_similarity'])
             finally:
                 window.close()
+
+    def test_header_drive_capacity_is_read_only_and_tree_requires_current_scan(self):
+        from sage.models import VolumeInfo
+        from sage.services.conversation import DriveAssistant
+        from sage.ui.application import SageController
+        from sage.ui.qt_application import QtApplication
+        from test_removal_inventory import scan
+
+        app = QApplication.instance() or QApplication([])
+        with patch.object(SageController, '_warm_ai'), patch.object(QtApplication, '_load_volumes'):
+            window = QtApplication()
+        try:
+            c = VolumeInfo('C:', 'Windows', 'NTFS')
+            e = VolumeInfo('E:', 'Data', 'NTFS')
+            window._set_volumes([c, e])
+            window._drive_capacity = {'C:': (120, 90, 30), 'E:': (100, 50, 50)}
+            window._render_drive_space()
+            cards = window._drive_capacity_strip._cards
+            self.assertEqual(tuple(cards), ('C:', 'E:'))
+            self.assertIn('Free: 50 B\nTotal: 100 B', cards['E:'][0].toolTip())
+            self.assertFalse(hasattr(cards['E:'][0], 'clicked'))
+            self.assertEqual(window.tree_stack.currentWidget(), window._empty_tree)
+            self.assertFalse(hasattr(window, 'retained_tree'))
+
+            result = scan({'Users/A/file': 5}, drive='C:')
+            window._set_volumes([result.volume, e])
+            window._result = result
+            window._conversation = DriveAssistant(result)
+            window.tree_panel.show_result(result)
+            window._sync_browser()
+            self.assertIs(window.tree_stack.currentWidget(), window.tree_panel)
+            window.drive_var.set(e.display_name)
+            self.assertIs(window.tree_stack.currentWidget(), window._empty_tree)
+            window.drive_var.set(result.volume.display_name)
+            self.assertIs(window.tree_stack.currentWidget(), window.tree_panel)
+        finally:
+            window.close()
+
+    def test_dark_theme_preference_survives_restart_and_matches_system_dark(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from PySide6.QtCore import QSettings, Qt
+        from PySide6.QtGui import QGuiApplication, QPalette
+        from sage.ui.application import SageController
+        from sage.ui.qt_application import QtApplication
+
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as directory, \
+             patch.object(SageController, '_warm_ai'), patch.object(QtApplication, '_load_volumes'), \
+             patch('sage.ui.qt_application.QSettings',
+                   side_effect=lambda *args: QSettings(str(Path(directory) / 'appearance.ini'), QSettings.Format.IniFormat)):
+            first = QtApplication()
+            first.theme_box.setCurrentText('Dark')
+            first._theme_settings.sync()
+            first.close()
+            second = QtApplication()
+            try:
+                self.assertEqual(second.theme_box.currentText(), 'Dark')
+                explicit = second.assistant_panel.transcript.palette().color(QPalette.ColorRole.Base)
+                hints = Mock()
+                hints.colorScheme.return_value = Qt.ColorScheme.Dark
+                with patch.object(QGuiApplication, 'styleHints', return_value=hints):
+                    second._theme('System')
+                self.assertEqual(second.assistant_panel.transcript.palette().color(QPalette.ColorRole.Base), explicit)
+            finally:
+                second._theme('System')
+                second.close()
+
+    def test_large_folder_orders_off_thread_and_preserves_order(self):
+        from threading import Event
+        from PySide6.QtCore import QTimer
+        from PySide6.QtTest import QTest
+        from sage.ui.qt_application import FileTree
+        from test_removal_inventory import scan
+
+        app = QApplication.instance() or QApplication([])
+        tree = FileTree(None)
+        model = tree.files
+        model.ASYNC_FOLDER_SIZE = 3
+        started, release = Event(), Event()
+        prepare = model._prepare_rows
+
+        def gated(*args):
+            started.set()
+            if not release.wait(3):
+                raise RuntimeError("Sort did not leave the Qt thread")
+            return prepare(*args)
+
+        try:
+            with patch.object(model, '_prepare_rows', side_effect=gated):
+                tree.show_result(scan({"smaller": 1, "biggest": 99, "middle": 54}))
+                root = model.index(0, 0)
+                if model.canFetchMore(root):
+                    model.fetchMore(root)
+                self.assertTrue(started.wait(1))
+                self.assertEqual(model.rowCount(root), 0)
+                ticks = []
+                QTimer.singleShot(0, lambda: ticks.append(True))
+                QTest.qWait(20)
+                self.assertTrue(ticks)
+                release.set()
+                for _ in range(50):
+                    if model.rowCount(root):
+                        break
+                    QTest.qWait(10)
+                self.assertEqual([model.index(row, 0, root).data() for row in range(3)],
+                                 ['biggest', 'middle', 'smaller'])
+        finally:
+            release.set()
+            model.stop_row_workers()
+            tree.close()
+
+    def test_app_actions_are_inline_and_generic_footer_is_suppressed(self):
+        from sage.services.cleanup import CleanupSuggestion
+        from sage.ui.application import SageController
+        from sage.ui.qt_application import QtApplication
+
+        app = QApplication.instance() or QApplication([])
+        with patch.object(SageController, '_warm_ai'), patch.object(QtApplication, '_load_volumes'):
+            window = QtApplication()
+        try:
+            paths = (r'C:\Apps\One', r'C:\Apps\Two')
+            chat = window.assistant_panel
+            chat.begin_reply()
+            chat.finish_reply(f"1. **One** · \x60{paths[0]}\x60 (200 MB)\n\nFirst app impact.\n\n"
+                              f"2. **Two** · \x60{paths[1]}\x60 (100 MB)\n\nSecond app impact.")
+            suggestions = [CleanupSuggestion(path, name, "Impact", size, False, "review_app")
+                           for path, name, size in zip(paths, ("One", "Two"), (200, 100))]
+            on_delete = Mock()
+            open_settings = Mock()
+            chat.add_cleanup_actions(suggestions, on_delete, show_details=False)
+            chat.add_open_buttons([{"label": "Open Installed apps", "target": "ms-settings:appsfeatures"}], open_settings)
+            text = chat.transcript.toPlainText()
+            self.assertEqual(text.count("Open Installed apps"), 2)
+            self.assertIn("(200 MB)  ·  Open Installed apps", text)
+            self.assertTrue(text.rstrip().endswith("Second app impact."))
+            self.assertEqual([record[1] for record in chat._chat_actions.values()], list(paths))
+            chat.set_reply_context(None, [{"question": "show more deletion items", "label": "View more"}])
+            self.assertEqual(chat.actions.count(), 0)
+            self.assertTrue(chat.transcript.toPlainText().rstrip().endswith("View more"))
+            from PySide6.QtCore import QUrl
+
+            with patch.object(chat, 'submit') as submit:
+                chat._activate_chat_action(QUrl(chat._pagination_action))
+            submit.assert_called_once_with("show more deletion items", "auto")
+        finally:
+            window.close()
+
+    def test_cleanup_folder_link_expands_and_selects_left_tree(self):
+        from PySide6.QtCore import QUrl
+        from sage.services.conversation import DriveAssistant
+        from sage.ui.application import SageController
+        from sage.ui.qt_application import QtApplication
+        from test_removal_inventory import scan
+
+        app = QApplication.instance() or QApplication([])
+        with patch.object(SageController, '_warm_ai'), patch.object(QtApplication, '_load_volumes'):
+            window = QtApplication()
+        try:
+            result = scan({'Users/A/Projects/example.txt': 20}, drive='C:')
+            window._set_volumes([result.volume])
+            window._result = result
+            window._conversation = DriveAssistant(result)
+            window.tree_panel.show_result(result)
+            window._sync_browser()
+            chat = window.assistant_panel
+            path = r'C:\Users\A\Projects'
+            chat.begin_reply()
+            chat.finish_reply(f"1. **\x60{path}\x60 (20 B)**\n\nReview before removal.")
+            chat.add_open_buttons([{'label': 'Show in tree', 'tree_path': path}], Mock())
+            self.assertIn("(20 B)  ·  Show in tree", chat.transcript.toPlainText())
+            chat._activate_chat_action(QUrl(next(iter(chat._chat_actions))))
+            index = window.tree_panel.currentIndex()
+            self.assertEqual(index.data(), 'Projects')
+            self.assertTrue(window.tree_panel.isExpanded(index.parent()))
+        finally:
+            window.close()
+
+    def test_switching_themes_preserves_history_inflight_reply_and_links(self):
+        from PySide6.QtCore import QPoint, QUrl
+        from PySide6.QtGui import QPalette
+        from sage.ui.application import SageController
+        from sage.ui.qt_application import QtApplication
+
+        app = QApplication.instance() or QApplication([])
+        with patch.object(SageController, '_warm_ai'), patch.object(QtApplication, '_load_volumes'):
+            window = QtApplication()
+        try:
+            window.show()
+            chat = window.assistant_panel
+            action = Mock()
+            chat.write("SAGE", "**Earlier answer**\\n" + "\\n".join(f"Line {n}" for n in range(180)))
+            chat._insert_action("Open details", action)
+            chat.begin_reply()
+            chat.append_reply("First streamed part.")
+            app.processEvents()
+            browser = chat.transcript
+            bar = browser.verticalScrollBar()
+            bar.setValue(300)
+            bar.sliderMoved.emit(300)
+            previous_top = browser.cursorForPosition(QPoint(0, 0)).blockNumber()
+            old_text = browser.toPlainText()
+            for theme in ("Dark", "Light", "System", "Dark"):
+                window._theme(theme)
+                app.processEvents()
+                self.assertEqual(browser.toPlainText(), old_text)
+                self.assertEqual(browser.cursorForPosition(QPoint(0, 0)).blockNumber(), previous_top)
+                normal = browser.document().find("Earlier answer").charFormat()
+                link = browser.document().find("Open details").charFormat()
+                self.assertEqual(normal.foreground().color(), browser.palette().color(QPalette.ColorRole.Text))
+                self.assertEqual(link.foreground().color(), browser.palette().color(QPalette.ColorRole.Link))
+                self.assertTrue(link.isAnchor())
+            chat._activate_chat_action(QUrl(link.anchorHref()))
+            action.assert_called_once()
+            chat.append_reply(" Second streamed part.")
+            chat._flush()
+            self.assertIn("First streamed part. Second streamed part.", browser.toPlainText())
+            chat.finish_reply("Final answer.")
+            self.assertIn("Earlier answer", browser.toPlainText())
+            self.assertIn("Final answer.", browser.toPlainText())
+        finally:
+            window._theme("System")
+            window.close()
+
+    def test_stream_chunks_and_rewrites_preserve_reader_position(self):
+        from sage.ui.application import SageController
+        from sage.ui.qt_application import QtApplication
+
+        app = QApplication.instance() or QApplication([])
+        with patch.object(SageController, '_warm_ai'), patch.object(QtApplication, '_load_volumes'):
+            window = QtApplication()
+        try:
+            window.show()
+            chat = window.assistant_panel
+            chat.write('SAGE', '\n'.join(f'Previous line {n}' for n in range(150)))
+            chat.begin_reply()
+            app.processEvents()
+            scroll = chat.transcript.verticalScrollBar()
+            self.assertEqual(scroll.value(), scroll.maximum())
+            for stage in ('Checking folders…', 'Checking Windows dependencies…'):
+                chat.set_status(stage)
+                self.assertEqual(scroll.value(), scroll.maximum())
+            chat.append_reply('Opening lines\n' * 80)
+            chat._flush()
+            self.assertEqual(scroll.value(), scroll.maximum())
+            scroll.setValue(120)
+            scroll.sliderMoved.emit(120)
+            for chunk in ('First part\n' * 80, 'Second part\n' * 80):
+                chat.append_reply(chunk)
+                chat._flush()
+                self.assertEqual(scroll.value(), 120)
+            chat.reset_reply()
+            chat.finish_reply('Final response\n' * 100)
+            self.assertEqual(scroll.value(), 120)
+            chat.jump_latest()
+            self.assertEqual(scroll.value(), scroll.maximum())
+        finally:
+            window.close()
+
+    def test_bad_cluster_record_is_hidden_only_from_system_drive_tree(self):
+        from sage.ui.qt_application import FileTree
+        from test_removal_inventory import scan
+
+        app = QApplication.instance() or QApplication([])
+        tree = FileTree(None)
+        for drive, expected in [('C:', ['visible.bin']), ('E:', ['$BadClus', 'visible.bin'])]:
+            model = tree.files
+            result = scan({'$BadClus': 8000, 'visible.bin': 50}, drive=drive)
+            tree.show_result(result)
+            root = model.index(0, 0)
+            if model.canFetchMore(root):
+                model.fetchMore(root)
+            self.assertEqual([model.index(i, 0, root).data() for i in range(model.rowCount(root))], expected)
 
     def test_alt_shows_mentions_and_ctrl_v_pastes_normally(self):
         from PySide6.QtCore import Qt
@@ -187,7 +511,7 @@ class QtRuntimeTests(unittest.TestCase):
         QTest.keyClick(composer, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
         self.assertEqual(composer.toPlainText(), 'Doc')
         suggest.assert_not_called()
-        self.assertIn('Alt', composer.placeholderText())
+        self.assertIn('Alt', composer.toolTip())
         QTest.keyClick(composer, Qt.Key.Key_Shift)
         self.assertTrue(composer._popup.isHidden())
         QTest.keyClick(composer, Qt.Key.Key_Alt)
@@ -197,36 +521,34 @@ class QtRuntimeTests(unittest.TestCase):
         self.assertIn(r'C:\Docs', composer.toPlainText())
         parent.close()
 
-    def test_drive_facts_only_show_during_slow_reply(self):
-        from types import SimpleNamespace
+    def test_progress_stacks_inline_and_disappears_on_first_answer_text(self):
+        from PySide6.QtWidgets import QLabel
         from sage.ui.application import SageController
         from sage.ui.qt_application import QtApplication
 
         app = QApplication.instance() or QApplication([])
-        with patch.object(SageController, '_warm_ai'), patch.object(QtApplication, '_load_volumes'), \
-                patch.object(QtApplication, '_bring_to_front'):
+        with patch.object(SageController, '_warm_ai'), patch.object(QtApplication, '_load_volumes'):
             window = QtApplication()
-            try:
-                window._result = SimpleNamespace(volume=SimpleNamespace(drive='E:'))
-                chat = window.assistant_panel
-                provider = Mock(return_value=('The scan found 2 PDFs.', 'Largest measured ZIP file: 4 GB.'))
-                chat.begin_reply(facts_provider=provider)
-                self.assertTrue(chat._fact_row.isHidden())
-                self.assertEqual(chat._fact_timer.interval(), 5000)
-                provider.assert_not_called()
-                chat._fact_timer.timeout.emit()
-                self.assertFalse(chat._fact_row.isHidden())
-                self.assertIn('E: scan', chat._fact_text.text())
-                self.assertIn('2 PDFs', chat._fact_text.text())
-                chat._next_fact.click()
-                self.assertIn('4 GB', chat._fact_text.text())
-                chat.finish_reply('Done.')
-                self.assertTrue(chat._fact_row.isHidden())
-                self.assertFalse(chat._fact_timer.isActive())
-                self.assertNotIn('2 PDFs', chat.transcript.toPlainText())
-            finally:
-                window.close()
-                app.processEvents()
+        try:
+            chat = window.assistant_panel
+            provider = Mock()
+            chat.begin_reply(facts_provider=provider)
+            chat.set_status("Finding candidates…")
+            chat.set_status("Checking related files…")
+            transcript = chat.transcript.toPlainText()
+            self.assertLess(transcript.index("Finding candidates"), transcript.index("Checking related files"))
+            self.assertEqual(transcript.count("Checking related files"), 1)
+            chat.append_reply("Answer text.")
+            chat.set_status("Late worker update")
+            self.assertNotIn("Checking related files", chat.transcript.toPlainText())
+            self.assertNotIn("Late worker update", chat.transcript.toPlainText())
+            self.assertIn("Answer text.", chat.transcript.toPlainText())
+            self.assertEqual(chat.findChild(QLabel, "composerHint").text(), "Hold Alt to mention path")
+            chat.finish_reply("Done.")
+            provider.assert_not_called()
+        finally:
+            window.close()
+            app.processEvents()
 
     def test_normal_launch_uses_qt_without_switch(self):
         from sage import __main__ as startup

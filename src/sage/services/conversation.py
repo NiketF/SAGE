@@ -484,11 +484,16 @@ class DriveAssistant:
         if self.evidence is None or not self.result.sizes_complete:
             return []
         root = self.result.volume.drive + '\\'
-        report = self.tools.deletion_contents_review(root, include_ranked=True, store=self._sensitive_store())
+        candidates = [item for item in self.tools.cleanup_suggestions(limit=None) if direct_cache_allowed(item)]
+        if not candidates:
+            return []
+        report = self.tools.deletion_contents_review(
+            root, include_ranked=True, store=self._sensitive_store(),
+            cleanup_candidates=candidates, cache_candidates_only=True,
+        )
         cache_keys = {ntpath.normcase(row['path']) for row in report.get('ranked_cleanup', ())
                       if row['direct_cleanup'] and row['verdict'] == 'Removable with conditions'}
-        return [item for item in self.tools.cleanup_suggestions(limit=None)
-                if direct_cache_allowed(item) and ntpath.normcase(item.path) in cache_keys][:12]
+        return [item for item in candidates if ntpath.normcase(item.path) in cache_keys]
 
     def _sensitive_store(self):
         store = getattr(self, '_sensitive', None)
@@ -503,11 +508,25 @@ class DriveAssistant:
         if not contents and direct_cache_allowed(CleanupSuggestion(area, '', '', 0)):
             candidate_scope = ntpath.dirname(area)
         candidates = self.tools.cleanup_suggestions(candidate_scope, limit=None) if candidate_scope else ()
+        # Large reviews can run several Python-only tree passes. Give the
+        # desktop a chance to process input without changing the review scope.
+        checked = 0
+        next_yield = time.monotonic() + 0.008
+
+        def checkpoint():
+            nonlocal checked, next_yield
+            checked += 1
+            if checked % 128 == 0 and time.monotonic() >= next_yield:
+                stopped = self._reply_cancelled.wait(0.001)
+                next_yield = time.monotonic() + 0.008
+                return stopped
+            return self._reply_cancelled.is_set()
+
         report = self.tools.deletion_contents_review(area,
                                  store=self._sensitive_store(),
                                  include_ranked=contents, limit=REMOVAL_PAGE_SIZE,
                                  all_entries=contents, cleanup_candidates=candidates, on_status=on_status,
-                                 cancelled=self._reply_cancelled.is_set)
+                                 cancelled=checkpoint)
         report['cleanup_actions'] = {ntpath.normcase(item.path): item for item in candidates}
         self._contents_review = (self.result, area, report)
         if 'error' in report:
@@ -559,7 +578,8 @@ class DriveAssistant:
                        verdict=verdict, recycle=item.get('recycle'), container=item.get('container'),
                        contents_only=item.get('contents_only', False),
                        direct_cleanup=item.get('direct_cleanup', False), app_review=item.get('app_review', False),
-                       contents_count=item.get('contents_count'), software_services=item.get('software_services', ()))
+                       contents_count=item.get('contents_count'), software_services=item.get('software_services', ()),
+                       kind=item.get('kind'), installed_owner=item.get('installed_owner'))
         if not contents:
             return list(rows.values())
         return sorted(rows.values(), key=lambda row: (row.get('verdict') == 'Keep', row.get('allocated') is None,
@@ -593,6 +613,9 @@ class DriveAssistant:
                 action = report.get('cleanup_actions', {}).get(ntpath.normcase(row['path']))
                 if action:
                     self.last_suggestions.append(action)
+            if (not row.get('app_review') and not row.get('installed_owner') and row['verdict'] != 'Keep'
+                    and (row.get('directory_review') or row.get('kind') == 'folder')):
+                self.last_links.append({'label': 'Show in tree', 'tree_path': row['path'], 'reveal_path': row['path']})
         verified_apps = any(row.get('app_review') for row in page)
         if verified_apps and contents and not offset:
             heading = '**Yes, there are options to review.**\n\n' + heading

@@ -65,13 +65,13 @@ def shell_file_operation(
     """Run a Shell copy/move/rename/recycle operation; return False if cancelled."""
     if os.name != "nt":
         raise RuntimeError("Windows Shell file operations require Windows.")
-    actions = {"copy": FO_COPY, "move": FO_MOVE, "rename": FO_RENAME, "recycle": FO_DELETE}
+    actions = {"copy": FO_COPY, "move": FO_MOVE, "rename": FO_RENAME, "recycle": FO_DELETE, "permanent delete": FO_DELETE}
     if action not in actions:
         raise ValueError(f"Unsupported file operation: {action}")
     if action in {"copy", "move", "rename"} and not destination:
         raise ValueError("A destination is required for this operation.")
 
-    if action == "recycle" and any(
+    if action in {"recycle", "permanent delete"} and any(
         windows_system_path(path, include_ancestors=True) or recycle_bin_path(path) for path in sources
     ):
         raise PermissionError("Use the Windows cleanup action for this location.")
@@ -82,7 +82,9 @@ def shell_file_operation(
     operation.wFunc = actions[action]
     operation.pFrom = ctypes.cast(from_buffer, wintypes.LPCWSTR)
     operation.pTo = ctypes.cast(to_buffer, wintypes.LPCWSTR) if to_buffer else None
-    operation.fFlags = FOF_ALLOWUNDO | (FOF_WANTNUKEWARNING if action == "recycle" else 0)
+    operation.fFlags = (FOF_ALLOWUNDO if action != "permanent delete" else 0)
+    if action == "recycle":
+        operation.fFlags |= FOF_WANTNUKEWARNING
     operation.lpszProgressTitle = "SAGE file operation"
 
     ole32 = ctypes.WinDLL("ole32", use_last_error=True)

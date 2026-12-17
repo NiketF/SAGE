@@ -942,7 +942,8 @@ class ToolRegistry:
 
     def deletion_contents_review(self, scope, *, offset=0, limit=24, include_ranked=False, store=None,
                                  exclude_kept=False, all_entries=False, apps=None, services=None,
-                                 cleanup_candidates=None, cancelled=lambda: False, on_status=None):
+                                 cleanup_candidates=None, cancelled=lambda: False, on_status=None,
+                                 cache_candidates_only=False):
         from .deletion_review import review_contents
         from .sensitive_store import SensitiveStore
         if cleanup_candidates is None:
@@ -952,7 +953,7 @@ class ToolRegistry:
                                store=store if store is not None else SensitiveStore(),
                                changes=self.scan_changes, offset=offset, limit=limit,
                                include_ranked=include_ranked, exclude_kept=exclude_kept, all_entries=all_entries,
-                               cleanup_candidates=cleanup_candidates)
+                               cleanup_candidates=cleanup_candidates, cache_candidates_only=cache_candidates_only)
 
     def _cleanup_candidates(self, scope, limit, *, full_apps=False, unified=False):
         items = self.cleanup_suggestions(scope, limit)

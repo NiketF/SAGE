@@ -330,7 +330,8 @@ def review_service_snapshot(evidence):
 
 def review_contents(evidence, scope, policy_for, *, store=None, apps=None, services=None,
                     offset=0, limit=PAGE_SIZE, changes=None, include_ranked=False, exclude_kept=False,
-                    all_entries=False, cleanup_candidates=(), cancelled=lambda: False, on_status=None):
+                    all_entries=False, cleanup_candidates=(), cancelled=lambda: False, on_status=None,
+                    cache_candidates_only=False):
     """Review target and direct children; descendants remain separate review scopes.
 
     All direct entries, including hard links and small files, are reachable by
@@ -701,7 +702,7 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
     ancestors.extend({'path': row['path'], 'reason': row['reason']} for row in ancestor_rows)
     target = explain(item)
     records = evidence.result.records
-    children = [] if item.get('is_reparse_point') or item['kind'] == 'file' else list(evidence.result.children.get(item['frn'], ()))
+    children = [] if (cache_candidates_only or item.get('is_reparse_point') or item['kind'] == 'file') else list(evidence.result.children.get(item['frn'], ()))
     def order(frn):
         record = records.get(frn)
         if record is None:
@@ -768,9 +769,10 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
     if include_ranked:
         if on_status:
             on_status('Checking supported cleanup and uninstall options…')
-        candidate_paths = [path for _, path in _cleanup_route_locations(evidence)]
-        candidate_paths.extend(app['location'] for app in verified_apps)
-        candidate_paths.extend(candidate.path for candidate in cleanup_candidates)
+        candidate_paths = [candidate.path for candidate in cleanup_candidates]
+        if not cache_candidates_only:
+            candidate_paths.extend(path for _, path in _cleanup_route_locations(evidence))
+            candidate_paths.extend(app['location'] for app in verified_apps)
         possible = {ntpath.normcase(ntpath.normpath(path)): path for path in candidate_paths}
         reviewed_by_path = {ntpath.normcase(row['path']): row for row in rows}
         for key, path in possible.items():

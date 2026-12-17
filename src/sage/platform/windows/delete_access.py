@@ -116,20 +116,26 @@ def registered_service_images(*, with_types=False):
                     with winreg.OpenKey(services, name) as service:
                         images = []
                         service_type = None
-                        if with_types:
-                            try:
-                                service_type = winreg.QueryValueEx(service, 'Type')[0]
-                            except OSError:
-                                complete = False
+                        try:
+                            service_type = winreg.QueryValueEx(service, "Type")[0]
+                        except FileNotFoundError:
+                            pass
+                        except OSError:
+                            complete = False
                         try:
                             images.append(winreg.QueryValueEx(service, "ImagePath")[0])
                         except FileNotFoundError:
                             pass
-                        try:
-                            with winreg.OpenKey(service, "Parameters") as parameters:
-                                images.append(winreg.QueryValueEx(parameters, "ServiceDll")[0])
-                        except FileNotFoundError:
-                            pass
+                        # ServiceDll describes a Win32 service hosted by a process.
+                        # Kernel and filesystem drivers load their ImagePath instead.
+                        if not isinstance(service_type, int) or not service_type & 0x0b:
+                            try:
+                                with winreg.OpenKey(service, "Parameters") as parameters:
+                                    images.append(winreg.QueryValueEx(parameters, "ServiceDll")[0])
+                            except FileNotFoundError:
+                                pass
+                        if with_types and images and not isinstance(service_type, int):
+                            complete = False
                 except OSError:
                     # Some unrelated system registrations can be unreadable.
                     # Keep any readable evidence and report this partial view.

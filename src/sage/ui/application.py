@@ -12,9 +12,11 @@ from pathlib import Path
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 
 from ..config import APP_NAME
 from ..models import ScanResult, VolumeInfo
+from ..platform.windows import lower_current_thread_priority
 from ..platform.windows.drives import get_disk_space, list_ntfs_volumes
 from ..platform.windows.file_operations import delete_permanently, empty_recycle_bin, shell_file_operation, show_properties
 from ..services.scan_changes import observe_paths, ScanChanges
@@ -379,6 +381,7 @@ class SageController:
                     _, _, result, conversation, error = event
                     if result is self._result and conversation is self._conversation:
                         self.status_var.set('Tree ready — cleanup suggestions could not be prepared.')
+
                         pending = getattr(self, '_scan_timings', None)
                         if pending and pending[0] == self._generation:
                             pending[1].update(cleanup_status='failed', cleanup_error_type=type(error).__name__)
@@ -391,7 +394,6 @@ class SageController:
                         self.assistant_panel.set_reply_context(None,[])
                         continue
                     self.assistant_panel.finish_reply(event[3])
-                    self.assistant_panel.set_reply_context(self._conversation.active_target,self._conversation.reply_actions)
                     if len(event) > 7 and event[7] is not None:
                         report, started = event[7]
                         elapsed = round(time.monotonic()-started, 3)
@@ -412,6 +414,7 @@ class SageController:
                             self._conversation.remember_suggestions(suggestions)
                     if len(event) > 5 and event[5]:
                         self.assistant_panel.add_open_buttons(event[5], self._open_settings)
+                    self.assistant_panel.set_reply_context(self._conversation.active_target,self._conversation.reply_actions)
                 elif kind == "assistant_token":
                     self.assistant_panel.append_reply(event[3])
                     if len(event) > 4 and event[4] is not None and event[3].strip():
@@ -510,8 +513,17 @@ class SageController:
 
     def _begin_file_index(self, *, sizes_ready=None):
         generation = self._generation
+        last_progress = 0.0
+
+        def publish_progress(current, total):
+            nonlocal last_progress
+            now = time.monotonic()
+            if current >= total or now - last_progress >= 0.125:
+                last_progress = now
+                self._events.put(("index_progress", generation, current, total))
+
         self._conversation.start_indexing(
-            on_progress=lambda current,total: self._events.put(("index_progress",generation,current,total)),
+            on_progress=publish_progress,
             on_semantic_progress=lambda state: self._events.put(("semantic_progress", generation, state)),
             sizes_ready=sizes_ready,
             build_similarity=True,
@@ -537,7 +549,7 @@ class SageController:
             return
         generation = self._generation
         cancel = getattr(self, '_size_cancel', None)
-        if cancel is not None:
+        if cancel is not None and getattr(type(self.assistant_panel), 'shows_wait_facts', True):
 
             def collect_facts():
                 facts = build_scan_facts(result, cancel.is_set)
@@ -568,7 +580,7 @@ class SageController:
             pending = getattr(self, '_scan_timings', None)
             if pending and pending[0] == self._generation:
                 pending[1]['cleanup_status'] = 'running'
-            # Same immutable scan and assistant snapshot; Tk is touched only on completion.
+            # The worker posts its results back to the UI thread.
             threading.Thread(target=self._cleanup_worker,
                 args=(generation, result, self._conversation), daemon=True, name='sage-cleanup').start()
         self.status_var.set(
@@ -583,6 +595,13 @@ class SageController:
         started = time.monotonic()
         try:
             suggestions = conversation.verified_scan_caches()
+            if callable(getattr(type(getattr(self, "assistant_panel", None)), "show_scan_caches", None)):
+                # Restore the scan's complete cleanup list with separate review
+                # actions for entries that cannot be cleared directly.
+                direct = {item.path.casefold(): item for item in suggestions}
+                candidates = conversation.tools.cleanup_suggestions(limit=None)
+                suggestions = [direct.get(item.path.casefold()) or replace(item, action="review_cache")
+                               for item in candidates]
             self._events.put(('cleanup_done', generation, result, conversation, suggestions,
                               time.monotonic() - started))
         except Exception as exc:
@@ -599,7 +618,9 @@ class SageController:
         if isinstance(changes, ScanChanges):
             suggestions = [s for s in suggestions if not changes.affected(s.path)]
         buttons_started = time.monotonic()
-        if suggestions:
+        if callable(getattr(type(self.assistant_panel), "show_scan_caches", None)):
+            self.assistant_panel.show_scan_caches(suggestions, self._delete_suggestion)
+        elif suggestions:
             self.assistant_panel.write('SAGE', 'Verified caches, largest first. Clearing a cache permanently removes its temporary files. The owning app may download or rebuild them.')
             self.assistant_panel.add_cleanup_actions(suggestions, self._delete_suggestion)
         pending = getattr(self, '_scan_timings', None)
@@ -707,6 +728,7 @@ class SageController:
             self._events.put(("assistant_token", generation, request_id, token, report, started))
 
         def worker() -> None:
+            lower_current_thread_priority()
             suggestions: list[CleanupSuggestion] = []
             links: list[dict] = []
             try:
@@ -957,6 +979,39 @@ class SageController:
         ):
             self._run_file_operation("recycle", paths)
         return "break"
+
+
+    def _permanent_delete_selection(self) -> None:
+        paths = self._selected_paths()
+        if not paths or self._file_operation_running:
+            return
+        result = self._result
+        generation = self._generation
+        before = observe_paths(paths)
+        if any(not identity for identity in before.values()):
+            self._messages.showerror(APP_NAME, "Windows could not verify every selected item. Refresh and try again.")
+            return
+        preview = "\n".join(paths[:5])
+        if len(paths) > 5:
+            preview += f"\n… and {len(paths) - 5} more"
+        if not self._messages.askyesno(
+            "Delete permanently",
+            f"Delete {len(paths)} selected item(s)?\n\n{preview}\n\n"
+            "Folders are deleted with their contents. This skips the Recycle Bin.",
+            icon="warning", parent=self,
+        ):
+            return
+        if generation != self._generation or result is not self._result:
+            return
+
+        owner = self.winfo_id()
+
+        def delete_selected():
+            if observe_paths(paths) != before:
+                raise PermissionError("The selected items changed. Select them again before deleting.")
+            return shell_file_operation("permanent delete", paths, owner_hwnd=owner)
+
+        self._run_file_operation("permanent delete", paths, operation=delete_selected)
 
 
     def _delete_suggestion(self, suggestion: CleanupSuggestion) -> None:

@@ -30,15 +30,18 @@ class TreeData:
     def _sort_children(self, child_frns: list[int]) -> list[int]:
         """Sort a list of child FRNs according to the current sort mode.
 
-        Folders always appear before files.  Missing size values are
+        Name sorts group folders first. Size sorts mix folders and files. Missing values are
         treated as 0 so that sorting never crashes.
         """
-        if self.result is None:
+        return self.sort_records(self.result, self._sort_mode, child_frns)
+
+    @staticmethod
+    def sort_records(result, mode, child_frns):
+        if result is None:
             return child_frns
 
-        records = self.result.records
-        dir_sizes = self.result.directory_sizes
-        mode = self._sort_mode
+        records = result.records
+        dir_sizes = result.directory_sizes
 
         folders: list[int] = []
         files: list[int] = []
@@ -62,6 +65,9 @@ class TreeData:
                 size = dir_sizes.get(r.frn, (0, 0))[1] if r.is_directory else r.allocated_size
                 return (size, r.name.casefold())
             return (r.name.casefold(),)
+
+        if mode.startswith(("allocated", "logical")):
+            return sorted(folders + files, key=_key, reverse=reverse)
 
         folders.sort(key=_key, reverse=reverse)
         files.sort(key=_key, reverse=reverse)

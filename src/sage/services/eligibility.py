@@ -9,7 +9,7 @@ for category in FILE_CATEGORIES:
 
 
 
-def descendants(scan, root, cancelled):
+def descendants(scan, root, cancelled, *, skip_directories=frozenset()):
     pending = list(scan.children.get(root, ()))
     seen = {root}
     while pending:
@@ -23,7 +23,8 @@ def descendants(scan, root, cancelled):
         if not record or record.attributes & 0x400:
             continue
         if record.is_directory:
-            pending.extend(scan.children.get(frn, ()))
+            if record.name.casefold() not in skip_directories:
+                pending.extend(scan.children.get(frn, ()))
         else:
             yield record
 
@@ -32,13 +33,17 @@ def review_files(evidence, root, markers, personal, cancelled):
     from ..platform.windows.delete_access import personal_storage_path
     scan = evidence.result
     folders = {}
+    skipped_dirs = frozenset({".git", "appdata", "node_modules", ".venv"})
+    root_path = scan.path_for(root)
+    if root_path is None or skipped_dirs.intersection(ntpath.normcase(root_path).split("\\")):
+        return
     # Only marker locations depend exclusively on the retained scan. Never
     # retain Windows protection or operation decisions across questions.
     if getattr(evidence, '_project_scan', None) is not scan:
         evidence._project_scan = scan
         evidence._project_markers = {}
     marked = evidence._project_markers.setdefault(frozenset(markers), {})
-    for record in descendants(scan, root, cancelled):
+    for record in descendants(scan, root, cancelled, skip_directories=skipped_dirs):
         if not record.size_ready or record.size_error or not record.allocated_size:
             continue
         parent = record.parent_frn
@@ -48,8 +53,6 @@ def review_files(evidence, root, markers, personal, cancelled):
             if not folder:
                 continue
             parts = ntpath.normcase(folder).split("\\")
-            if any(part in {".git", "appdata", "node_modules", ".venv"} for part in parts):
-                continue
             project = None
             ancestor = parent
             seen = set()
