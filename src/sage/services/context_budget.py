@@ -43,7 +43,7 @@ class ContextBudget:
         except (OSError, ValueError):
             return
 
-    def prepare(self):
+    def prepare(self, *, download_missing=True):
         with self.lock:
             if self.tokenizer is not None:return True
             if self._cache_worker is not None:return False
@@ -57,6 +57,9 @@ class ContextBudget:
                 asset = (Path(os.environ.get('LOCALAPPDATA') or Path.home())
                          / 'SAGE' / 'tokenizers' / 'qwen35-4b-851bf6e.json')
                 if not asset.is_file():
+                    if not download_missing:
+                        self.reason = 'Tokenizer cache missing'
+                        return False
                     # Keep the 8K fallback this session, avoiding a mid-session runner reload.
                     self._cache_worker = threading.Thread(target=self._cache_asset, args=(asset,),
                                                           daemon=True, name='sage-tokenizer-cache')

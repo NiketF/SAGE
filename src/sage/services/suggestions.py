@@ -104,7 +104,22 @@ def suggest(result, text: str, cursor: int | None = None, *, limit: int = _LIMIT
         for candidate, start, end in _path_attempts(path):
             rows = _complete_path(result, index, candidate, limit)
             if rows:
-                return Fragment(text[start:end], start, end), _materialize(result, rows, limit, removed)
+                materialized = _materialize(result, rows, limit, removed)
+                # An accepted absolute path can precede another mention in
+                # the same question. Complete the new name at the caret.
+                tail = re.fullmatch(r'\s+(?:and|with|versus|vs\.)\s+(.+)', head[end:], re.I)
+                if (tail and ntpath.isabs(candidate) and any(
+                        ntpath.normcase(item.path) == ntpath.normcase(candidate) for item in materialized)):
+                    offset = end + tail.start(1)
+                    suffix = head[offset:].rstrip(_PUNCTUATION)
+                    if index is not None:
+                        for new_name in _token_fragments(suffix):
+                            matches = _name_rows(index, new_name.text.casefold(), limit)
+                            if matches:
+                                fragment = Fragment(new_name.text, offset + new_name.start, offset + new_name.end)
+                                return fragment, _materialize(result, matches, limit, removed)
+                    return None, []
+                return Fragment(text[start:end], start, end), materialized
         return None, []
     trimmed = head.rstrip(_PUNCTUATION)
     if not trimmed or trimmed[-1].isspace():

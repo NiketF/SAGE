@@ -424,7 +424,12 @@ class OllamaClient:
     def chat(self, messages: list[dict], on_token: Callable[[str], None] | None = None, *, think: bool = False, tools: list | None = None, timeout_seconds: float | None = None, max_tokens: int = 320, response_format=None) -> dict:
         if self._cancelled.is_set(): raise RuntimeError('The scan conversation was cancelled.')
         output_tokens=min(max_tokens,640)
-        context_window,context_metrics=self._context_budget().select(messages,tools,response_format,output_tokens,self._preferred_context())
+        budget = self._context_budget()
+        # An interactive request can be the first use of the client. Use the
+        # same verified context profile as preload when its local asset exists.
+        if self.transport is None and self._preferred_context() == 4096 and budget.reason == 'Not prepared':
+            budget.prepare(download_missing=False)
+        context_window,context_metrics=budget.select(messages,tools,response_format,output_tokens,self._preferred_context())
         state = None
         resident = False
         if self.transport is None:
