@@ -138,12 +138,6 @@ For an ordinary drive question, type part of a known folder name, press **Alt**,
 
 On the first launch with automatic placement, SAGE checks writable fixed NTFS drives that have more space available to your account than the drive holding your Windows app data. It tries the one with the most free space first and creates a private folder. The chosen location stays the same as free space changes. You can scan C: and store its index on another drive. If the chosen location is unavailable, SAGE can still scan and browse, but it does not silently create a replacement index on C:.
 
-### Upgrading an existing checkout or VS Code setup
-
-1. Close SAGE and restart it from the updated checkout. Check **File index** for the exact path.
-2. If it shows a new location, rescan the drives you want indexed there. Wait for **Finishing file search** to complete, then confirm that search finds a known filename and the new `index.sqlite3` exists.
-3. SAGE does not move or delete the old index. To reclaim space after verifying the new one, close SAGE and remove only the **old** `%LOCALAPPDATA%\SAGE\index.sqlite3` and its matching `index.sqlite3-wal` and `index.sqlite3-shm` files, if present. If the active index still points to the Windows profile or reports that it is unavailable, do not remove it. Keep `sensitive.sqlite3`, `index-location.json`, and the rest of the folder.
-
 ### What stays on the PC
 
 The default assistant sends the question and selected scan evidence to Ollama on the same PC at `127.0.0.1:11434`, not to a cloud model. The index and logs may contain private filenames or paths. Do not attach the database to an issue, and remove personal details from any log excerpt you share. Dependency installation and model downloads are separate network steps.
