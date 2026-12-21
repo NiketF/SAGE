@@ -259,7 +259,7 @@ class ToolRegistry:
         self.scan_changes = None
         self.semantic = None
 
-    def cleanup_suggestions(self, scope=None, limit=12):
+    def cleanup_suggestions(self, scope=None, limit=12, *, cache_only=False):
         if not self.evidence or not self.evidence.result.sizes_complete:
             return []
         from .sensitive_store import SensitiveStore, VolumeIdentityMismatch
@@ -298,6 +298,11 @@ class ToolRegistry:
                 self._cleanup_cache = None
             self._scoped_cleanup_cache.clear()
             self._cleanup_blocked_paths = protected_paths
+        if cache_only:
+            items = find_cleanup_suggestions(
+                result, limit=None, minimum=1, scope=scope, scope_frn=scope_entry['frn'] if scope_entry else None,
+                blocked_paths=protected_paths, cache_only=True)
+            return [s for s in items if not self.scan_changes or not self.scan_changes.affected(s.path)][:limit]
         if scope is None or ntpath.normcase(ntpath.normpath(scope)) == ntpath.normcase(root):
             if self._cleanup_cache is None:
                 self._cleanup_cache = find_cleanup_suggestions(result, limit=None, blocked_paths=protected_paths)

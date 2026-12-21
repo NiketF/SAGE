@@ -1097,9 +1097,11 @@ class DeletionReviewTests(unittest.TestCase):
     def test_scoped_chat_offers_only_verified_browser_cache_for_direct_clearing(self):
         scope = r'C:\Users\Ada\AppData\Local'
         cache = scope + r'\Google\Chrome\User Data\Default\Cache'
+        tiny_cache = scope + r'\go-build'
         unsafe_cache = scope + r'\Google\Chrome\User Data\Other\Cache'
         assistant = DriveAssistant(scan({
             'Users/Ada/AppData/Local/Google/Chrome/User Data/Default/Cache/data_0': 50 * 1024**2,
+            'Users/Ada/AppData/Local/go-build/compiled': 512,
             'Users/Ada/AppData/Local/Google/Chrome/User Data/Other/Cache/login data': 75 * 1024**2,
         }, drive='C:'))
         from dataclasses import replace
@@ -1122,6 +1124,10 @@ class DeletionReviewTests(unittest.TestCase):
             self.assertNotIn(unsafe_cache, reply)
             self.assertEqual([item.path for item in assistant.last_suggestions], [cache])
             self.assertIsNotNone(assistant.confirm_removable(cache))
+            scan_actions = assistant.scan_cache_options()
+            self.assertEqual([row.path for row in scan_actions if row.action == 'delete'], [cache, tiny_cache])
+            self.assertIsNotNone(assistant.confirm_removable(tiny_cache))
+            self.assertNotIn(unsafe_cache, [row.path for row in scan_actions])
             self.store.record(cache + r'\data_0', reason='Required data', source='fixture')
             self.assertIsNone(assistant.confirm_removable(cache))
 

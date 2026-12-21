@@ -12,7 +12,6 @@ from pathlib import Path
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import replace
 
 from ..config import APP_NAME
 from ..models import ScanResult, VolumeInfo
@@ -595,14 +594,10 @@ class SageController:
     def _cleanup_worker(self, generation, result, conversation):
         started = time.monotonic()
         try:
-            suggestions = conversation.verified_scan_caches()
             if callable(getattr(type(getattr(self, "assistant_panel", None)), "show_scan_caches", None)):
-                # Restore the scan's complete cleanup list with separate review
-                # actions for entries that cannot be cleared directly.
-                direct = {item.path.casefold(): item for item in suggestions}
-                candidates = conversation.tools.cleanup_suggestions(limit=None)
-                suggestions = [direct.get(item.path.casefold()) or replace(item, action="review_cache")
-                               for item in candidates]
+                suggestions = conversation.scan_cache_options()
+            else:
+                suggestions = conversation.verified_scan_caches()
             self._events.put(('cleanup_done', generation, result, conversation, suggestions,
                               time.monotonic() - started))
         except Exception as exc:

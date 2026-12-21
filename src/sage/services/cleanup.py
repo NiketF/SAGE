@@ -21,10 +21,10 @@ import ntpath
 MIN_SUGGESTION_BYTES = 20 * 1024 * 1024
 MAX_SUGGESTIONS = 12
 _USER = r"users\\[^\\]+\\"
-_DIRECT_BROWSER_CACHE = re.compile(
-    _USER + r"appdata\\local\\(?:(?:google\\chrome|microsoft\\edge)\\user data\\[^\\]+\\"
-    r"(?:cache|code cache|gpucache)|"
-    r"mozilla\\firefox\\profiles\\[^\\]+\\cache2)"
+_DIRECT_USER_CACHE = re.compile(
+    _USER + r"appdata\\local\\(?:(?:google\\chrome|microsoft\\edge|bravesoftware\\brave-browser)"
+    r"\\user data\\[^\\]+\\(?:cache|code cache|gpucache)|"
+    r"mozilla\\firefox\\profiles\\[^\\]+\\cache2|go-build)"
 )
 
 
@@ -48,9 +48,9 @@ class CleanupSuggestion:
 
 
 def direct_cache_allowed(suggestion: CleanupSuggestion) -> bool:
-    """Direct cleanup covers contents of recognized browser cache directories only."""
+    """Clear only contents of recognized, regenerable per-user caches."""
     relative = ntpath.splitdrive(ntpath.normcase(ntpath.normpath(suggestion.path)))[1].lstrip("\\")
-    return bool(suggestion.action == "delete" and suggestion.contents_only and _DIRECT_BROWSER_CACHE.fullmatch(relative))
+    return bool(suggestion.action == "delete" and suggestion.contents_only and _DIRECT_USER_CACHE.fullmatch(relative))
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +63,8 @@ class _Rule:
     action: str = "delete"
     directory: bool = True
     sibling: str = ""
+    cache: bool = False
+    windows_managed: bool = False
 
 
 def _rule(names: str, pattern: str, title: str, reason: str, **options) -> _Rule:
@@ -76,11 +78,11 @@ _RULES = (
           "Left over from a Windows upgrade. After deleting, you can no longer roll back that upgrade.",
           contents_only=False),
     _rule("download", r"^windows\\softwaredistribution\\download$", "Windows Update download cache",
-          "This matches the conventional Windows Update download location. Installation and update activity were not checked; review Windows Temporary files cleanup first."),
+          "This matches the conventional Windows Update download location. Installation and update activity were not checked; review Windows Temporary files cleanup first.", cache=True, windows_managed=True),
     _rule("deliveryoptimization", r"^windows\\softwaredistribution\\deliveryoptimization$",
-          "Delivery Optimization cache", "This matches a Delivery Optimization cache location. Review eligible contents through Windows Storage cleanup."),
+          "Delivery Optimization cache", "This matches a Delivery Optimization cache location. Review eligible contents through Windows Storage cleanup.", cache=True, windows_managed=True),
     _rule("cache", r"^windows\\serviceprofiles\\networkservice\\appdata\\local\\microsoft\\windows\\deliveryoptimization\\cache$",
-          "Delivery Optimization cache", "This matches a Delivery Optimization cache location. Review eligible contents through Windows Storage cleanup."),
+          "Delivery Optimization cache", "This matches a Delivery Optimization cache location. Review eligible contents through Windows Storage cleanup.", cache=True, windows_managed=True),
     _rule("temp", r"^windows\\temp$", "Windows temporary files",
           "Leftovers from installers and system tasks. Files still in use are skipped."),
     _rule("temp", _USER + r"appdata\\local\\temp$", "Your temporary files",
@@ -95,29 +97,29 @@ _RULES = (
           "Full memory dump from a past blue screen. Only useful for debugging.", directory=False),
     _rule("cache|code cache|gpucache|cachestorage",
           _USER + r"appdata\\local\\.+\\user data\\[^\\]+\\(cache|code cache|gpucache|service worker\\cachestorage)$",
-          "Browser cache", "This matches a browser cache location. Prefer browser cleanup; clearing it can require downloads and affect offline content. Close the browser first."),
+          "Browser cache", "This matches a browser cache location. Prefer browser cleanup; clearing it can require downloads and affect offline content. Close the browser first.", cache=True),
     _rule("cache2", _USER + r"appdata\\local\\mozilla\\firefox\\profiles\\[^\\]+\\cache2$", "Firefox cache",
-          "This matches a Firefox cache location. Review it through Firefox cleanup and close Firefox before removing files."),
+          "This matches a Firefox cache location. Review it through Firefox cleanup and close Firefox before removing files.", cache=True),
     _rule("cache|code cache|gpucache|cacheddata|cachestorage",
           _USER + r"appdata\\roaming\\[^\\]+\\(cache|code cache|gpucache|cacheddata|service worker\\cachestorage)$",
-          "App cache (Discord, Teams, VS Code, Slack, …)", "This matches a conventional app cache location. Confirm the owning app and that its contents can be regenerated; close the app before cleanup."),
+          "App cache (Discord, Teams, VS Code, Slack, …)", "This matches a conventional app cache location. Confirm the owning app and that its contents can be regenerated; close the app before cleanup.", cache=True),
     _rule("inetcache", _USER + r"appdata\\local\\microsoft\\windows\\inetcache$", "Internet cache",
-          "Cached web content used by Windows components. Rebuilt automatically."),
+          "Cached web content used by Windows components. Rebuilt automatically.", cache=True),
     _rule("dxcache|glcache|dxccache|d3dscache",
           _USER + r"appdata\\local\\(nvidia\\(dxcache|glcache)|amd\\(dxcache|glcache|dxccache)|d3dscache)$",
-          "GPU shader cache", "Compiled shaders. Games rebuild them; the first launch afterward may stutter."),
+          "GPU shader cache", "Compiled shaders. Use Windows or the graphics app to clear these. Games may run more slowly while shaders rebuild.", cache=True, action="review_cache"),
     _rule("cache", _USER + r"appdata\\local\\pip\\cache$", "pip download cache",
-          "This matches a conventional pip cache location, not proof that packages are installed or remain downloadable. Review with pip cache tools."),
+          "This matches a conventional pip cache location, not proof that packages are installed or remain downloadable. Review with pip cache tools.", cache=True),
     _rule("npm-cache", _USER + r"appdata\\(local|roaming)\\npm-cache$", "npm cache",
-          "This matches an npm cache location. Confirm package sources remain available and review with npm cache tools."),
+          "This matches an npm cache location. Confirm package sources remain available and review with npm cache tools.", cache=True),
     _rule("cache", _USER + r"appdata\\local\\yarn\\cache$", "Yarn cache",
-          "This matches a Yarn cache location. Confirm package sources remain available before clearing the cache."),
+          "This matches a Yarn cache location. Confirm package sources remain available before clearing the cache.", cache=True),
     _rule("v3-cache", _USER + r"appdata\\local\\nuget\\v3-cache$", "NuGet HTTP cache",
-          "Downloaded NuGet metadata and packages. Rebuilt on the next restore."),
+          "Downloaded NuGet metadata and packages. Rebuilt on the next restore.", cache=True),
     _rule("caches", _USER + r"\.gradle\\caches$", "Gradle cache",
-          "This matches a Gradle cache location. Later builds may need downloads or locally generated dependencies; check before removal."),
+          "This matches a Gradle cache location. Later builds may need downloads or locally generated dependencies; check before removal.", cache=True),
     _rule("go-build", _USER + r"appdata\\local\\go-build$", "Go build cache",
-          "Compiled Go build output. Rebuilt on the next build."),
+          "Compiled Go build output. Rebuilt on the next build.", cache=True),
     # Installed apps (Electron resources, extensions, global npm) ship node_modules too and cannot
     # be restored with npm install, so only a top-level node_modules beside package.json qualifies.
     _rule("node_modules",
@@ -243,7 +245,8 @@ def check_live_cache(result: ScanResult, suggestion: CleanupSuggestion) -> dict[
 
 def find_cleanup_suggestions(
     result: ScanResult, limit: int | None = MAX_SUGGESTIONS, minimum: int = MIN_SUGGESTION_BYTES,
-    *, scope: str | None = None, scope_frn: int | None = None, blocked_paths: tuple[str, ...] = ()
+    *, scope: str | None = None, scope_frn: int | None = None, blocked_paths: tuple[str, ...] = (),
+    cache_only: bool = False
 ) -> list[CleanupSuggestion]:
     """Return the largest rule-matched items, without nesting one inside another."""
     if not result.sizes_complete:
@@ -252,7 +255,8 @@ def find_cleanup_suggestions(
     secondary = not windows_system_path(result.volume.drive + "\\", include_ancestors=True)
     found: list[CleanupSuggestion] = []
     # Only reject impossible names here; the original ordered rules decide eligibility.
-    candidate_names = {name for rule in _RULES for name in rule.names}
+    rules = [rule for rule in _RULES if not cache_only or rule.cache]
+    candidate_names = {name for rule in rules for name in rule.names}
     personal = personal_folders()
     scope_key = ntpath.normcase(ntpath.normpath(scope)).rstrip("\\") + "\\" if scope else ""
     blocked = tuple(ntpath.normcase(ntpath.normpath(path)).rstrip("\\") + "\\" for path in blocked_paths)
@@ -263,7 +267,7 @@ def find_cleanup_suggestions(
         if name not in candidate_names:
             continue
         relative: str | None = None
-        for rule in _RULES:
+        for rule in rules:
             if rule.directory != record.is_directory:
                 continue
             if name not in rule.names:
@@ -276,7 +280,7 @@ def find_cleanup_suggestions(
                 break
             if relative is None:
                 path = result.path_for(record.frn)
-                if (path is None or credential_path(path) or windows_system_path(path, include_ancestors=True)
+                if (path is None or credential_path(path)
                         or personal_storage_path(path, personal)):
                     break
                 key = ntpath.normcase(ntpath.normpath(path)).rstrip("\\") + "\\"
@@ -286,18 +290,24 @@ def find_cleanup_suggestions(
                     break
                 relative = path[prefix:].casefold()
             if rule.pattern.search(relative):
+                inside_windows = windows_system_path(path, include_ancestors=True)
+                if inside_windows and not (cache_only and rule.windows_managed):
+                    break
                 if not _retained_cleanup_path(result, record.frn):
                     break
                 if rule.sibling and not _has_sibling(result, record.parent_frn, rule.sibling):
                     break
-                if driver_related(path, rule.title) or contains_driver_files(result, record.frn):
+                review_driver_cache = cache_only and rule.action == "review_cache"
+                if (not review_driver_cache and driver_related(path, rule.title)
+                        or contains_driver_files(result, record.frn)):
                     break
                 if record.is_directory and contains_credentials(result, record.frn):
                     break
                 if secondary and contains_software_payload(result, record.frn):
                     break
                 found.append(CleanupSuggestion(
-                    path, rule.title, rule.reason, allocated, rule.contents_only, rule.action
+                    path, rule.title, rule.reason, allocated, rule.contents_only,
+                    "windows_cache" if inside_windows else rule.action
                 ))
                 break
     found.sort(key=lambda suggestion: (-suggestion.allocated, suggestion.path.casefold()))

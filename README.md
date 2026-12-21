@@ -34,6 +34,14 @@ If a folder mixes protected and reviewable content, SAGE can skip the parent and
 
 The chat itself does not delete, move, or uninstall files. Separate file actions in the tree can modify your drive. Read the action and confirmation carefully, and rescan after changes.
 
+### Clear caches after scanning C:
+
+After size measurements finish, SAGE lists non-empty caches it recognizes across C:, largest first. The Assistant shows eight at a time; select **View more** to continue. This list does not require Ollama.
+
+- **Delete cache contents…** opens a confirmation for one verified cache. Close the owning app first. SAGE rechecks the cache before removing anything, preserves the folder itself, and skips files it cannot safely remove. This bypasses the Recycle Bin; the app may need to rebuild or download cached data.
+- **Open Storage settings** directs Windows-managed caches, such as Windows Update downloads, to Windows cleanup controls. SAGE does not clear them directly.
+- A folder name alone does not make something a cache. Unsupported or unverified caches do not get a direct delete action. Graphics caches may require Windows or the owning app. Browser profiles, app settings, credentials, and installed programs are not cache cleanup targets.
+
 ## Quick start
 
 ### What you need

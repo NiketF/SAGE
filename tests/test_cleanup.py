@@ -46,6 +46,26 @@ def cleanup_scan():
 
 
 class CleanupSuggestionTests(unittest.TestCase):
+    def test_cache_scan_includes_small_supported_caches_without_treating_all_names_as_safe(self):
+        from unittest.mock import patch
+        from sage.services.cleanup import direct_cache_allowed
+        from test_removal_inventory import scan
+
+        result = scan({
+            'Users/Ada/AppData/Local/BraveSoftware/Brave-Browser/User Data/Default/Cache/data': 8000,
+            'Users/Ada/AppData/Local/NVIDIA/DXCache/shader.bin': 20000,
+            'Users/Bob/AppData/Local/go-build/artifact': 4000,
+            'Windows/SoftwareDistribution/Download/update.cab': 30000,
+            'Users/Ada/AppData/Local/BraveSoftware/Brave-Browser/User Data/Default/Service Worker/CacheStorage/site': 7000,
+            'Users/Ada/AppData/Local/BraveSoftware/Brave-Browser/User Data/Default/Code Cache/login data': 5000,
+            'Users/Ada/Projects/Cache/work.bin': 9000000,
+        }, drive='C:')
+        with patch.dict(os.environ, {'SystemRoot': r'C:\Windows'}):
+            rows = find_cleanup_suggestions(result, limit=None, minimum=1, cache_only=True)
+        self.assertEqual([item.allocated for item in rows], [30000, 20000, 8000, 7000, 4000])
+        self.assertEqual(rows[0].action, 'windows_cache')
+        self.assertEqual([direct_cache_allowed(item) for item in rows], [False, False, True, False, True])
+
     def test_secondary_scope_keeps_clean_cache_and_excludes_programs_and_registered_services(self):
         from unittest.mock import patch
         from sage.services.conversation import DriveAssistant

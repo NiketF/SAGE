@@ -25,6 +25,7 @@ from ..platform.windows.delete_access import windows_system_path
 from ..platform.windows.drives import list_ntfs_volumes
 from ..services.evidence import format_bytes
 from ..services.cleanup import direct_cache_allowed
+from ..services.conversation import DELETION_PAGE_SIZE
 from ..services.local_ai import settings_links
 from ..services.suggestions import apply_suggestion
 from ..services.scan_changes import ScanChanges
@@ -1308,25 +1309,47 @@ class Chat(QWidget):
             cursor.insertBlock()
             cursor.insertText(text, QTextCharFormat())
 
-    def show_scan_caches(self, suggestions, on_delete):
+    def show_scan_caches(self, suggestions, on_delete, *, offset=0):
         if not suggestions:
-            self.write("SAGE", "The C: scan found no matching cleanup items.")
+            self.write("SAGE", "The C: scan found no recognized caches with measured space.")
             return
 
-        self.write("SAGE", "C: cleanup options · Largest first")
-        for item in sorted(suggestions, key=lambda candidate: (-candidate.allocated, candidate.path.casefold())):
-            self._insert(f"\n\n{item.title} · {format_bytes(item.allocated)}\n{item.path}  ·  ")
-            if item.action == "review_cache":
-                def review(candidate=item):
-                    self.window._messages.showinfo(
-                        candidate.title,
-                        f"{candidate.path}\n\n{candidate.reason}\n\n"
-                        "Use the owning app or Windows Storage to review cleanup.",
-                    )
-                self._insert_action("Review cleanup", review, path=item.path, inline=True)
-            else:
-                self._insert_action("Remove permanently…", lambda candidate=item: on_delete(candidate),
+        if offset == 0:
+            suggestions = tuple(sorted(suggestions, key=lambda item: (-item.allocated, item.path.casefold())))
+        end = min(offset + DELETION_PAGE_SIZE, len(suggestions))
+        self.write("SAGE", f"C: cache cleanup | Largest first | Showing {offset + 1}-{end} of {len(suggestions)}")
+        for item in suggestions[offset:end]:
+            self._insert(f"\n\n{item.title} | {format_bytes(item.allocated)}\n{item.path}")
+            if direct_cache_allowed(item):
+                self._insert("  |  ")
+                self._insert_action("Delete cache contents...", lambda candidate=item: on_delete(candidate),
                                     path=item.path, inline=True)
+            elif item.action == "windows_cache":
+                def open_storage():
+                    try:
+                        self.window._open_settings(settings_links("Storage settings")[0]["target"])
+                    except OSError:
+                        self.set_status("Could not open Windows Storage settings.")
+                self._insert("  |  ")
+                self._insert_action("Open Storage settings", open_storage, path=item.path, inline=True)
+            else:
+                self._insert(f"\nNo direct delete: {item.reason}")
+
+        if end < len(suggestions):
+            def next_page():
+                if getattr(self.window, "_assistant_busy", False):
+                    self.set_status("Wait for the current answer before showing more caches.")
+                    return
+                self._invalidate_chat_actions(keys={more})
+                changes = self.window.tree_panel.changes
+                remaining = suggestions[:end] + tuple(item for item in suggestions[end:]
+                                                       if not changes.affected(item.path))
+                if len(remaining) > end:
+                    self.show_scan_caches(remaining, on_delete, offset=end)
+                else:
+                    self.set_status("No more unchanged caches in this scan.")
+            self._insert("\n\n")
+            more = self._insert_action("View more", next_page, inline=True)
 
     def clear_scan_actions(self):
         self._cleanup_explanation_positions.clear()

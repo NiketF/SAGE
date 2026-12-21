@@ -159,17 +159,56 @@ class QtRuntimeTests(unittest.TestCase):
         panel = Chat(window)
         chosen = Mock()
         small = CleanupSuggestion(r'C:\Small', 'Small cache', 'Temporary', 20, action='review_cache')
-        large = CleanupSuggestion(r'C:\Large', 'Large cache', 'Temporary', 50)
+        large = CleanupSuggestion(r'C:\Users\Ada\AppData\Local\Go-build', 'Large cache', 'Temporary', 50)
         panel.show_scan_caches([small, large], chosen)
         text = panel.transcript.toPlainText()
         self.assertLess(text.index('Large cache'), text.index('Small cache'))
-        direct, review = list(panel._chat_actions)
+        direct, = panel._chat_actions
+        self.assertIn("No direct delete", text)
+        self.assertNotIn("Review cleanup", text)
         panel._activate_chat_action(QUrl(direct))
-        panel._activate_chat_action(QUrl(review))
         chosen.assert_called_once_with(large)
-        window._messages.showinfo.assert_called_once()
+        window._messages.showinfo.assert_not_called()
         panel.clear_scan_actions()
         self.assertFalse(panel._chat_actions)
+
+    def test_scan_cache_view_more_keeps_order_and_skips_changed_rows(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtWidgets import QWidget
+        from types import SimpleNamespace
+        from sage.services.cleanup import CleanupSuggestion
+        from sage.ui.qt_application import Chat
+
+        app = QApplication.instance() or QApplication([])
+        class Window(QWidget):
+            _conversation = object()
+            _messages = Mock()
+            _warm_ai = _cancel_answer = _path_suggestions = lambda *args: None
+
+        window = Window()
+        window.tree_panel = SimpleNamespace(changes=SimpleNamespace(affected=lambda path: path == r'C:\cache-2'))
+        window._open_settings = Mock()
+        panel = Chat(window)
+        chosen = Mock()
+        rows = [CleanupSuggestion(fr'C:\cache-{n}', f'Test cache {n:02}', 'Review only',
+                                  n, action='review_cache') for n in range(1, 11)]
+        rows[0] = CleanupSuggestion(r'C:\cache-1', 'Windows example', 'Use Storage', 1, action='windows_cache')
+        panel.show_scan_caches(rows, chosen)
+        first = panel.transcript.toPlainText()
+        self.assertIn('Showing 1-8 of 10', first)
+        self.assertLess(first.index('Test cache 10'), first.index('Test cache 03'))
+        self.assertNotIn('Test cache 02', first)
+        more, = panel._chat_actions
+        panel._activate_chat_action(QUrl(more))
+        panel._activate_chat_action(QUrl(more))
+        second = panel.transcript.toPlainText()
+        self.assertEqual(second.count('Windows example'), 1)
+        self.assertNotIn('Test cache 02', second)
+        self.assertNotIn('Delete cache contents', second)
+        chosen.assert_not_called()
+        storage, = panel._chat_actions
+        panel._activate_chat_action(QUrl(storage))
+        window._open_settings.assert_called_once_with('ms-settings:storagesense')
 
     def test_browser_cache_action_uses_confirmation_callback_for_exact_suggestion(self):
         from sage.services.cleanup import CleanupSuggestion

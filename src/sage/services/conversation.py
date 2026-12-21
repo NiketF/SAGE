@@ -1,6 +1,7 @@
 """Model-led drive conversations over validated, read-only evidence tools."""
 from __future__ import annotations
 
+from dataclasses import replace
 from difflib import SequenceMatcher
 import json
 import mimetypes
@@ -495,12 +496,20 @@ class DriveAssistant:
     def cleanup_suggestions(self):
         return self.tools.cleanup_suggestions()
 
-    def verified_scan_caches(self):
+    def scan_cache_options(self):
+        candidates = self.tools.cleanup_suggestions(limit=None, cache_only=True)
+        direct = {item.path for item in self.verified_scan_caches(candidates)}
+        return [item if item.path in direct or item.action == 'windows_cache'
+                else replace(item, action='review_cache') for item in candidates]
+
+    def verified_scan_caches(self, candidates=None):
         """Use the same policy for the scan's cache buttons and assistant reviews."""
         if self.evidence is None or not self.result.sizes_complete:
             return []
         root = self.result.volume.drive + '\\'
-        candidates = [item for item in self.tools.cleanup_suggestions(limit=None) if direct_cache_allowed(item)]
+        if candidates is None:
+            candidates = self.tools.cleanup_suggestions(limit=None, cache_only=True)
+        candidates = [item for item in candidates if direct_cache_allowed(item)]
         if not candidates:
             return []
         report = self.tools.deletion_contents_review(
@@ -920,7 +929,7 @@ class DriveAssistant:
         services = registered_service_images(with_types=True)
         self.evidence._review_services = (time.monotonic() + 30, services)
         key = ntpath.normcase(ntpath.normpath(path))
-        candidates = self.tools.cleanup_suggestions(ntpath.dirname(path), limit=None)
+        candidates = self.tools.cleanup_suggestions(ntpath.dirname(path), limit=None, cache_only=True)
         candidate = next((item for item in candidates if ntpath.normcase(item.path) == key), None)
         if candidate is None:
             return None
