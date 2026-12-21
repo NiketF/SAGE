@@ -52,12 +52,72 @@ class ItemRequestTests(unittest.TestCase):
                                    {'goal':'relocate', 'destination':'path:1'},
                                    {'answer':'Check whether anything still uses the old path.'})
         first = assistant.ask(r'Can I redistribute "C:\Inbox\bundle.7z"?')
-        self.assertIn('free up', first)
+        self.assertIn('What change are you considering', first)
+        self.assertNotIn('free up disk space', first)
         self.assertFalse(assistant.last_suggestions)
         reply = assistant.ask('Move it to D:\\')
         self.assertIn('bundle.7z', reply)
         self.assertIn('D:\\', reply)
         self.assertEqual([r'C:\Inbox\bundle.7z'], assistant.focus)
+
+    def test_alt_mention_and_impact_followup_keep_source_and_destination(self):
+        source = r'C:\Left\Work'
+        namesake = r'C:\Right\Work'
+        destination = r'D:\Archive'
+        answers = iter((
+            {'goal': 'relocate', 'subject': 'path:1'},
+            {'answer': 'Shortcuts using the old path could fail.'},
+            {'goal': 'relocation_impact'},
+            {'answer': 'Tools configured with the old path could fail.'},
+            {'goal': 'relocate'},
+            {'answer': 'Links to the old path could fail.'},
+        ))
+        calls = []
+
+        def respond(payload):
+            calls.append(payload['messages'][-1]['content'])
+            return {'message': {'content': json.dumps(next(answers))}}
+
+        assistant = DriveAssistant(scan({'Left/Work/note.txt': 30, 'Right/Work/note.txt': 60}, drive='C:'),
+                                   OllamaClient(transport=respond))
+        assistant.focus = [namesake]
+        first = assistant.ask(f'Could I put this folder in a different place, into "{destination}"?', [source])
+        self.assertIn(source, first)
+        self.assertIn(destination, first)
+        self.assertNotIn(namesake, first)
+        followup = assistant.ask('Would old shortcuts still open it?', [source])
+        self.assertIn(source, followup)
+        self.assertIn(destination, followup)
+        self.assertIn('configured with the old path', followup)
+        self.assertEqual(json.loads(calls[2].split('\nCurrent request:', 1)[0])['active_relocation'],
+                         {'source': source, 'destination': destination})
+        self.assertEqual(json.loads(calls[3])['evidence']['source'], source)
+
+        changed = assistant.ask('What would be affected if I moved this one instead?', [namesake])
+        self.assertIn(namesake, changed)
+        self.assertNotIn(destination, changed)
+        self.assertNotIn('active_relocation', json.loads(calls[4].split('\nCurrent request:', 1)[0]))
+        self.assertEqual(assistant.focus, [namesake])
+        self.assertFalse(assistant.last_suggestions)
+
+    def test_explicit_source_takes_priority_over_alt_mention(self):
+        active = r'C:\Inbox\bundle.7z'
+        source = r'C:\Inbox\Docs'
+        assistant = self.assistant({'goal':'relocate','subject':active},
+                                   {'answer':'Links to the old path could stop working.'})
+        reply = assistant.ask(f'Can I relocate {source} to D:?', [active])
+        self.assertIn(source, reply)
+        self.assertIn('D:', reply)
+        self.assertNotIn(active, reply)
+        self.assertEqual(assistant.focus, [source])
+        self.assertFalse(assistant.last_suggestions)
+
+    def test_destination_only_does_not_inspect_destination_when_source_is_missing(self):
+        assistant = self.assistant({'goal':'relocate', 'subject':'path:1'})
+        reply = assistant.ask(r'Can it be transferred into "C:\Inbox"?', [])
+        self.assertIn('Which item', reply)
+        self.assertFalse(assistant.focus)
+        self.assertEqual(assistant.last_timings['model_calls'], 1)
 
     def test_fabricated_destination_is_rejected(self):
         assistant = self.assistant({'goal':'relocate','destination':'F:\\made-up'})

@@ -14,7 +14,7 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from datetime import datetime, timezone
 from ..platform.windows.delete_access import personal_folders, personal_storage_path, registered_service_images, windows_system_path
 from .known_folders import describe
-from .driver_protection import contains_driver_files, driver_related
+from .driver_protection import contains_driver_files, driver_related, driver_suite_container
 from .deletion_review import catalog_snapshot, recommendation_explanation, review_service_snapshot, shared_component
 from .cleanup import find_cleanup_suggestions, CleanupSuggestion
 from .evidence import format_bytes
@@ -73,6 +73,9 @@ def removal_options(apps, cleanup, reviewed=(), *, protected_paths=(), reviewed_
         row.update(space=item['size'], allocated=item['allocated'], review_purpose=purpose,
                    review_impact=impact, review_route=item['removal_route'], direct_cleanup=item.get('direct_cleanup', False),
                    contents_only=item.get('contents_only', False), app_review=item.get('app_review', False))
+        if item['verdict'] == 'Needs review':
+            row['review_verdict'] = item['verdict']
+            row['software_services'] = item.get('software_services', ())
         if owner := item.get('installed_owner'):
             row['name'] = owner['name']
         if item.get('app_review'):
@@ -111,10 +114,23 @@ def removal_options(apps, cleanup, reviewed=(), *, protected_paths=(), reviewed_
 
 def assessed_options(report, *, include_review=False):
     """Use the same verified operations and personal review rows on every surface."""
+    excluded = set(report.get('excluded_folders', ()))
     options = removal_options((), (), report.pop('ranked_cleanup', ()),
                               protected_paths=report.pop('ranked_protected_paths', ()),
-                              reviewed_items=report['items'], include_review=include_review)
+                              reviewed_items=[item for item in report['items']
+                                              if ntpath.normcase(item['path']) not in excluded],
+                              include_review=include_review)
     rows = {ntpath.normcase(row['path']): row for row in options}
+    if report.get('shortlist'):
+        # Pick the specific supported action when two reported routes overlap.
+        covered = set()
+        for key in rows:
+            parent = ntpath.dirname(key)
+            while parent != key:
+                if parent in rows:
+                    covered.add(parent)
+                key, parent = parent, ntpath.dirname(parent)
+        rows = {key: row for key, row in rows.items() if key not in covered}
     for row in report.get('directory_reviews', ()):
         rows.setdefault(ntpath.normcase(row['path']), row)
     for row in report.get('personal_reviews', ()):
@@ -246,17 +262,25 @@ class ToolRegistry:
     def cleanup_suggestions(self, scope=None, limit=12):
         if not self.evidence or not self.evidence.result.sizes_complete:
             return []
-        from .sensitive_store import SensitiveStore
+        from .sensitive_store import SensitiveStore, VolumeIdentityMismatch
 
         result = self.evidence.result
+        if result.volume.volume_guid is not None:
+            from ..platform.windows.volume_identity import volume_guid
+            if volume_guid(result.volume.drive) != result.volume.volume_guid:
+                return []
         root = result.volume.drive + '\\'
         scope_entry = self.evidence.inspect(scope) if scope else None
         if scope_entry is not None and 'error' in scope_entry:
             return []
         registrations, _ = review_service_snapshot(self.evidence)
-        catalog, _ = catalog_snapshot(SensitiveStore())
+        try:
+            catalog, _ = catalog_snapshot(SensitiveStore(), result.volume)
+        except VolumeIdentityMismatch:
+            return []
         blocked = {path for path, *_ in registrations if self.evidence.within(path, root)}
         blocked.update(row['path'] for row in catalog if self.evidence.within(row['path'], root)
+                       and row.get('identity_status') not in {'unbound_legacy', 'unverified_volume'}
                        and self._removal_assessment(row['path'])['category'] != 'container_review_children')
         if not windows_system_path(root, include_ancestors=True):
             blocked.update(app['location'] for app in self.evidence._installed_applications(full=True)
@@ -943,7 +967,7 @@ class ToolRegistry:
     def deletion_contents_review(self, scope, *, offset=0, limit=24, include_ranked=False, store=None,
                                  exclude_kept=False, all_entries=False, apps=None, services=None,
                                  cleanup_candidates=None, cancelled=lambda: False, on_status=None,
-                                 cache_candidates_only=False):
+                                 cache_candidates_only=False, shortlist=False):
         from .deletion_review import review_contents
         from .sensitive_store import SensitiveStore
         if cleanup_candidates is None:
@@ -953,7 +977,8 @@ class ToolRegistry:
                                store=store if store is not None else SensitiveStore(),
                                changes=self.scan_changes, offset=offset, limit=limit,
                                include_ranked=include_ranked, exclude_kept=exclude_kept, all_entries=all_entries,
-                               cleanup_candidates=cleanup_candidates, cache_candidates_only=cache_candidates_only)
+                               cleanup_candidates=cleanup_candidates, cache_candidates_only=cache_candidates_only,
+                               shortlist=shortlist)
 
     def _cleanup_candidates(self, scope, limit, *, full_apps=False, unified=False):
         items = self.cleanup_suggestions(scope, limit)
@@ -1248,7 +1273,7 @@ class ToolRegistry:
                                   len(parts) > 1 and parts[1] in {'system32', 'syswow64', 'winsxs', 'servicing'}):
             critical = True
         container = not parts or (len(parts) == 1 and first in {'users', 'program files', 'program files (x86)', 'programdata'})
-        container = container or (first == 'users' and len(parts) == 2)
+        container = container or (first == 'users' and len(parts) == 2) or driver_suite_container(parts)
         app_area = first in {'program files', 'program files (x86)'} or parts[2:5] == ['appdata', 'local', 'programs']
         if critical:
             category = 'system_managed'

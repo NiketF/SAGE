@@ -7,6 +7,7 @@ import os
 from ctypes import wintypes
 
 from ...models import VolumeInfo
+from .volume_identity import volume_guid
 
 DRIVE_FIXED = 3
 
@@ -50,7 +51,7 @@ def get_volume_info(drive: str) -> VolumeInfo:
     )
     if not ok:
         raise ctypes.WinError(ctypes.get_last_error())
-    return VolumeInfo(letter, label.value, filesystem.value)
+    return VolumeInfo(letter, label.value, filesystem.value, volume_guid(root))
 
 
 def list_ntfs_volumes() -> list[VolumeInfo]:

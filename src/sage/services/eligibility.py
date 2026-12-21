@@ -9,7 +9,7 @@ for category in FILE_CATEGORIES:
 
 
 
-def descendants(scan, root, cancelled, *, skip_directories=frozenset()):
+def descendants(scan, root, cancelled, *, skip_directories=frozenset(), skip_roots=frozenset()):
     pending = list(scan.children.get(root, ()))
     seen = {root}
     while pending:
@@ -23,13 +23,13 @@ def descendants(scan, root, cancelled, *, skip_directories=frozenset()):
         if not record or record.attributes & 0x400:
             continue
         if record.is_directory:
-            if record.name.casefold() not in skip_directories:
+            if frn not in skip_roots and record.name.casefold() not in skip_directories:
                 pending.extend(scan.children.get(frn, ()))
         else:
             yield record
 
 
-def review_files(evidence, root, markers, personal, cancelled):
+def review_files(evidence, root, markers, personal, cancelled, *, skip_roots=frozenset()):
     from ..platform.windows.delete_access import personal_storage_path
     scan = evidence.result
     folders = {}
@@ -43,7 +43,7 @@ def review_files(evidence, root, markers, personal, cancelled):
         evidence._project_scan = scan
         evidence._project_markers = {}
     marked = evidence._project_markers.setdefault(frozenset(markers), {})
-    for record in descendants(scan, root, cancelled, skip_directories=skipped_dirs):
+    for record in descendants(scan, root, cancelled, skip_directories=skipped_dirs, skip_roots=skip_roots):
         if not record.size_ready or record.size_error or not record.allocated_size:
             continue
         parent = record.parent_frn
@@ -110,10 +110,10 @@ def operation_for(*, protected, personal, linked, has_services, service_app,
     return 'keep' if owned else 'review'
 
 
-def directory_inventory(scan, root, cancelled):
+def directory_inventory(scan, root, cancelled, *, separate=lambda path: False):
     """Walk children before parents. A protected child blocks the whole-folder suggestion."""
     from .cleanup import credential_path
-    from .driver_protection import driver_related
+    from .driver_protection import driver_related, driver_suite_name
     pending = [(root, False)]
     seen = set()
     blocked = set()
@@ -138,6 +138,8 @@ def directory_inventory(scan, root, cancelled):
                     or node.attributes & 0x400 or node.parent_frn != frn):
                 blocked.add(frn)
                 continue
+            if node.is_directory and driver_suite_name(node.name) and separate(scan.path_for(child)):
+                blocked.add(child)
             if (credential_path(node.name) or driver_related(node.name, vendor_hints=False)
                     or node.name.casefold() == '.git'):
                 blocked.add(frn)
@@ -145,3 +147,65 @@ def directory_inventory(scan, root, cancelled):
                     blocked.add(child)
             if node.is_directory:
                 pending.append((child, False))
+
+
+def review_branches(scan, root, protected, boundaries, cancelled, *, split, hidden, separate=()):
+    """Emit disjoint review branches around known restrictions and supported actions.
+
+    The first pass keeps only identities of mixed branches. The second emits the
+    maximal remaining branches, not a review row per file in a folder.
+    """
+    from functools import lru_cache
+    from .cleanup import credential_path
+
+    from .driver_protection import driver_payload, driver_suite_name
+
+    @lru_cache(maxsize=4096)
+    def sensitive_name(name):
+        return credential_path(name) or driver_payload(name)
+    records, children = scan.records, scan.children
+    unresolved = scan.unresolved_frns
+    closed = set(protected)
+    mixed = set(boundaries)
+    seen = {root}
+    pending = [(root, False)]
+    while pending:
+        if cancelled():
+            raise InterruptedError("Review stopped")
+        frn, exiting = pending.pop()
+        record = records[frn]
+        if exiting:
+            if frn in mixed and frn != root:
+                mixed.add(record.parent_frn)
+            continue
+        pending.append((frn, True))
+        for i, child in enumerate(children.get(frn, ())):
+            if not i % 1024 and cancelled():
+                raise InterruptedError("Review stopped")
+            node = records.get(child)
+            if (child in seen or child in unresolved or node is None
+                    or node.parent_frn != frn or node.attributes & 0x400
+                    or child in closed or sensitive_name(node.name)):
+                closed.add(child)
+                mixed.add(frn)
+                continue
+            seen.add(child)
+            if child in separate or (node.is_directory and driver_suite_name(node.name) and split(node)):
+                mixed.add(frn)
+            if node.is_directory:
+                pending.append((child, False))
+            elif child in mixed:
+                mixed.add(frn)
+
+    pending = list(children.get(root, ()))
+    while pending:
+        if cancelled():
+            raise InterruptedError("Review stopped")
+        frn = pending.pop()
+        if frn in closed or frn in boundaries:
+            continue
+        record = records[frn]
+        if record.is_directory and (frn in mixed or split(record)):
+            pending.extend(children.get(frn, ()))
+        elif not hidden(record):
+            yield record

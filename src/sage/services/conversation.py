@@ -338,6 +338,7 @@ class DriveAssistant:
         self.focus=[]
         self.unresolved_paths=[]
         self._last_selection=()
+        self._last_relocation = None
         self.listed=[]
         self._subject_choice=None
         self._offline_review=None
@@ -527,6 +528,8 @@ class DriveAssistant:
                                  store=self._sensitive_store(),
                                  include_ranked=contents, limit=REMOVAL_PAGE_SIZE,
                                  all_entries=contents, cleanup_candidates=candidates, on_status=on_status,
+                                 shortlist=contents and windows_system_path(
+                                     self.result.volume.drive + '\\', include_ancestors=True),
                                  cancelled=checkpoint)
         report['cleanup_actions'] = {ntpath.normcase(item.path): item for item in candidates}
         self._contents_review = (self.result, area, report)
@@ -547,6 +550,10 @@ class DriveAssistant:
     def _deletion_rows(self, report, *, contents, include_protected=False):
         from .deletion_review import recommendation_explanation
 
+        if contents and report.get('shortlist') and not include_protected:
+            return [dict(option, verdict=option.get('review_verdict') or (
+                'Removable with conditions' if option.get('review_route') else 'Needs review'))
+                for option in report['removal_options']]
         rows = {}
         if contents:
             for option in report.get('removal_options', []):
@@ -580,14 +587,19 @@ class DriveAssistant:
                        contents_only=item.get('contents_only', False),
                        direct_cleanup=item.get('direct_cleanup', False), app_review=item.get('app_review', False),
                        contents_count=item.get('contents_count'), software_services=item.get('software_services', ()),
-                       kind=item.get('kind'), installed_owner=item.get('installed_owner'))
+                       kind=item.get('kind'), installed_owner=item.get('installed_owner'),
+                       whole_branch_review=item.get('whole_branch_review', False))
         if not contents:
             return list(rows.values())
+        if not include_protected and windows_system_path(
+                ntpath.splitdrive(report['scope'])[0] + '\\', include_ancestors=True):
+            from .deletion_review import distinct_branches
+            rows = distinct_branches(rows)
         return sorted(rows.values(), key=lambda row: (row.get('verdict') == 'Keep', row.get('allocated') is None,
                                                      -(row.get('allocated') or 0), row['path'].casefold()))
 
-    def _deletion_answer(self, question, report, *, contents, offset, started, deadline, on_token, on_reset, explain_item=True, offline=False):
-        from .deletion_review import deletion_item_text
+    def _deletion_answer(self, question, report, *, contents, offset, started, deadline, on_token, on_reset, explain_item=True, offline=False, on_status=None):
+        from .deletion_review import deletion_item_text, protection_coverage_text
 
         rows = report['deletion_rows']
         page = rows[offset:offset + DELETION_PAGE_SIZE]
@@ -597,6 +609,12 @@ class DriveAssistant:
                 return 'Use Windows Storage cleanup for the contents. This scan found no eligible direct cleanup here.', False
             return ("Couldn't verify anything safe to remove here." if contents and not offset
                     else 'No further items were found in this deletion review.'), False
+        if report.get('shortlist'):
+            from .deletion_review import branch_facts
+            from ..platform.windows.delete_access import personal_folders
+            personal = personal_folders()
+            for row in page:
+                branch_facts(self.evidence, row, personal)
         if contents:
             heading = f"**Deletion review for `{report['scope']}` ({offset + 1}–{offset + len(page)} of {len(rows)})**"
             if report.get('directory_reviews'):
@@ -630,7 +648,8 @@ class DriveAssistant:
 
         def render():
             return '\n\n'.join(part for part in (
-                heading, report.get('deletion_coverage'), *(deletion_item_text(row, i if contents else None)
+                heading, report.get('deletion_coverage'), protection_coverage_text(report),
+                *(deletion_item_text(row, i if contents else None)
                            for i, row in enumerate(page, offset + 1)),
             ) if part)
 
@@ -640,23 +659,42 @@ class DriveAssistant:
         if started_stream:
             self.last_timings.setdefault('first_display_seconds', round(time.monotonic() - started, 3))
             on_token(render())
-        explanation_rows = [row for row in page if not row.get('direct_cleanup') and not row.get('personal_review') and not row.get('directory_review')
-                            and not (contents and row.get('app_review') and row.get('review_impact'))]
+        system_cleanup = contents and 'deletion_coverage' not in report and windows_system_path(
+            ntpath.splitdrive(report['scope'])[0] + '\\', include_ancestors=True)
+        explanation_rows = [
+            row for row in page
+            if not row.get('direct_cleanup') and not row.get('personal_review')
+            and (system_cleanup or not row.get('directory_review'))
+            and not (contents and row.get('app_review') and row.get('review_impact'))
+        ]
         if online and explanation_rows and deadline > time.monotonic():
             by_path = {row['path']: row for row in explanation_rows}
+            explained = set()
+
+            def report_progress():
+                if system_cleanup and on_status:
+                    on_status(f'Local AI is adding explanations: {len(explained)} of {len(by_path)} ready.')
+
+            report_progress()
 
             def add_impact(path, prose):
                 if self._reply_cancelled.is_set():
                     return
                 by_path[path]['review_explanation'] = prose
+                explained.add(path)
                 if started_stream:
                     on_reset()
                     on_token(render())
+                if len(explained) < len(by_path):
+                    report_progress()
 
             if contents or page[0]['verdict'] == 'Removable with conditions':
                 self.explain_suggestions(explanation_rows, question, on_explanation=add_impact,
                                          timeout=deadline - time.monotonic(), impact_only=True, record_timings=True,
                                          folder_review=contents and 'deletion_coverage' not in report)
+                if system_cleanup and on_status and not self._reply_cancelled.is_set():
+                    on_status(f'AI explanations ready: {len(explained)} of {len(by_path)}. '
+                              'The cleanup review remains available.')
             elif explanation := self._explain_deletion(question, report, deadline):
                 add_impact(page[0]['path'], ' '.join(explanation.split()))
         return render(), started_stream
@@ -841,6 +879,12 @@ class DriveAssistant:
             return target.get('removal_route') or ''
         options = assessed_options(review)
         review.update(removal_options=options, removal_offset=0)
+        if review.get('shortlist'):
+            from .deletion_review import branch_facts
+            from ..platform.windows.delete_access import personal_folders
+            personal = personal_folders()
+            for row in options[:REMOVAL_PAGE_SIZE]:
+                branch_facts(self.evidence, row, personal)
         lines = [f'**Removal options inside {area}**', *removal_option_page(options)]
         owner = target.get('installed_owner')
         if owner and ntpath.normcase(owner['path']) != ntpath.normcase(area):
@@ -1085,7 +1129,7 @@ class DriveAssistant:
             on_status(f"Preparing {len(report['deletion_rows'])} reviewed items…")
         answer, streamed = self._deletion_answer(
             question, report, contents=contents, offset=0, started=started, deadline=deadline,
-            on_token=on_token, on_reset=on_reset, explain_item=explain_item, offline=offline)
+            on_token=on_token, on_reset=on_reset, explain_item=explain_item, offline=offline, on_status=on_status)
         if not self._reply_cancelled.is_set():
             self.focus = [report['target']['path']]
             self.tools.focus = list(self.focus)
@@ -1186,6 +1230,14 @@ class DriveAssistant:
                  'recent_kind':self.history[-1].get('context_kind','local') if self.history else None,
                  'last_search':{key:value for key,value in search.items() if key not in {'snapshot','numbered_results','semantic_candidates','coverage','totals'}} if search else None,
                  'displayed_results':[{key:value for key,value in row.items() if key in {'number','path','kind','name'}} for row in self.listed[:8]]}
+        relocation = self._last_relocation
+        changed_selection = bool(selected_paths) and tuple(selected_paths) != self._last_selection
+        current_target = list(selected_paths) if changed_selection else self.focus or list(selected_paths)
+        if len(current_target) == 1:
+            context['active_item'] = current_target[0]
+        if (relocation and not changed_selection and self.focus == [relocation['source']]
+                and not (self.tools.scan_changes and self.tools.scan_changes.affected(relocation['source']))):
+            context['active_relocation'] = relocation
         if explicit_types:
             context['literal_type_filters'] = explicit_types
         if cleanup_choice and cleanup_choice[0] is self.result:
@@ -1209,6 +1261,8 @@ class DriveAssistant:
             goals = ['overview','advice','duplicates',*sorted(REMOVAL_GOALS)]
         if 'overview' in goals:
             goals.extend(ITEM_GOALS)
+            if 'active_relocation' in context:
+                goals.append('relocation_impact')
         options = {key:{k:v for k,v in spec.items() if k!='description'} for key,spec in arguments.items()
                    if key not in {'query','extension','extensions','media_type','category','file_types','field','offset'}}
         references = list(dict.fromkeys([
@@ -1252,6 +1306,14 @@ class DriveAssistant:
                 goal='search'
         elif goal not in goals:
             raise ValueError('Unknown interpretation goal.')
+        if goal == 'relocation_impact':
+            recent = context['active_relocation']
+            if plan or literal_paths or reference_numbers or self._subject_choice:
+                raise ValueError('The follow-up does not identify the previous move.')
+            self.last_timings.update(routing_kind=goal, routing_calls=1)
+            return {'intent': 'assessment', 'response_kind': 'relocate',
+                    'subject': recent['source'], 'scope': None, 'result_number': None,
+                    'lookup': None, 'args': {'destination': recent['destination']}}
         if goal in {'advice', 'overview', 'remove_item', 'cleanup_inventory'}:
             for field, default in (('match', 'all'), ('types', []), ('options', {}), ('review_removal', False)):
                 if plan.get(field) == default:
@@ -1264,8 +1326,9 @@ class DriveAssistant:
                 raise ValueError(self._requested_drive_error)
         # Older plans can put a destination drive in the search scope.
         # A volume label must never bind an unrelated same-named folder.
-        if goal in {'advice', 'remove_item'} and plan.get('scope_kind') == 'drive' and re.search(
-                r'\b(?:to|onto|into)\s+(?:drive\s+)?[a-z]:(?![\\/])', question, re.I):
+        drive_destination = re.search(r'\b(?:to|onto|into)\s+(?:drive\s+)?["\x27\x60]?([a-z]:)(?![\\/])',
+                                      question, re.I)
+        if goal in {'advice', 'remove_item'} and plan.get('scope_kind') == 'drive' and drive_destination:
             goal = 'advice'
             plan.pop('scope', None)
             plan.pop('scope_kind', None)
@@ -1378,27 +1441,56 @@ class DriveAssistant:
         if goal in ITEM_GOALS:
             subject = plan.get('subject')
             destination = plan.get('destination') if goal == 'relocate' else None
+            if goal == 'relocate' and not destination:
+                if len(destinations) == 1:
+                    destination = next(path for path in literal_paths if ntpath.normcase(path) in destinations)
+                elif drive_destination:
+                    destination = drive_destination[1]
             if destination:
                 paths = {f'path:{n}': path for n, path in enumerate(literal_paths, 1)}
                 destination = paths.get(destination, destination)
                 # A destination is a user-supplied label, never a lookup or an action.
                 if destination.casefold() not in question.casefold() or len(destination) > 32767:
                     raise ValueError('The destination was not supplied.')
-            sources = [path for path in literal_paths if not destination or
-                       ntpath.normcase(path.rstrip('\\')) != ntpath.normcase(destination.rstrip('\\'))]
+
+            def path_key(path):
+                return ntpath.normcase(ntpath.normpath(path)).rstrip('\\')
+
+            dest_key = path_key(destination) if destination else None
+            sources = [path for path in literal_paths if path_key(path) != dest_key]
+            number = plan.get('result_number')
+            # The path parser preserves an unquoted utterance and a scanned
+            # prefix; a terminal drive clause is not part of the source.
+            if drive_destination and dest_key == path_key(drive_destination[1]) and len(sources) == 2:
+                for source in sources:
+                    if all(other == source or
+                           re.fullmatch(re.escape(source) + r'\s+' + re.escape(drive_destination[0]), other, re.I)
+                           for other in sources):
+                        sources = [source]
+                        break
             if len(sources) > 1:
                 return {'intent':'conversation', 'response_kind':'clarify', 'lookup':None,
                         'clarification':'Which single item should I check? Give the source path.'}
             if sources:
-                subject = sources[0]
-            elif destination and literal_paths and (not subject or subject in ('path:1', destination)):
-                focus = selected_paths if selected_paths and tuple(selected_paths)!=self._last_selection else self.focus
-                if len(focus) != 1:
-                    return {'intent':'conversation', 'response_kind':'clarify', 'lookup':None,
-                            'clarification':'Which item do you want to move?'}
-                subject = focus[0]
+                # Literal source identity outranks the model's selection or ordinal.
+                subject, number = sources[0], None
+            elif goal == 'relocate':
+                if destination and subject and (
+                        path_key(subject) == dest_key or
+                        any(subject == f'path:{n}' and path_key(path) == dest_key
+                            for n, path in enumerate(literal_paths, 1))):
+                    subject = None
+                if (changed_selection and len(current_target) == 1 and subject and not ntpath.isabs(subject)
+                        and path_key(subject) == ntpath.basename(path_key(current_target[0])) and number is None):
+                    subject = current_target[0]
+                if not subject and number is None:
+                    if len(current_target) == 1:
+                        subject = current_target[0]
+                    elif destination:
+                        return {'intent':'conversation', 'response_kind':'clarify', 'lookup':None,
+                                'clarification':'Which item do you want to move?'}
             plan = {'intent':'assessment', 'response_kind':goal, 'subject':subject,
-                    'scope':None, 'result_number':plan.get('result_number'), 'lookup':None,
+                    'scope':None, 'result_number':number, 'lookup':None,
                     'args':{'destination':destination} if destination else {}}
         elif goal in REMOVAL_GOALS:
             normalize_review(plan, literal_paths)
@@ -1975,7 +2067,7 @@ class DriveAssistant:
             offset = report['deletion_offset'] + DELETION_PAGE_SIZE
             reply, streamed_page = self._deletion_answer(
                 report.get('deletion_question', question), report, contents=True, offset=offset,
-                started=started, deadline=deadline, on_token=on_token, on_reset=on_reset)
+                started=started, deadline=deadline, on_token=on_token, on_reset=on_reset, on_status=on_status)
             report['deletion_offset'] = offset
             return self._finish(question, reply, started, None if streamed_page else on_token)
         ranked_request = review_request == 'show more cleanup candidates'
@@ -2221,17 +2313,19 @@ class DriveAssistant:
                                     and not clean_scope[0].casefold().startswith('safe to')
                                     and not _PURPOSE_REQUEST.match(request)
                                     and not _COMPLEX_CLEANUP_REQUEST.search(request))
-                # With a live model, its structured intent decides how to use
-                # the verified target. Keep these shortcuts for offline use.
+                # Reuse the explicit cleanup grammar for a single resolved
+                # path. The local model can still explain the verified list.
+                # Ambiguous questions go through the structured planner.
                 offline = (self.client.transport is None and (purpose_request or cleanup_fallback)
                            and self.client.runtime_state() in {'Offline', 'Unloaded', 'Loading'})
-                if cleanup_fallback and offline:
+                if cleanup_fallback and self.client.transport is None and (offline or windows_system_path(
+                        self.result.volume.drive + '\\', include_ancestors=True)):
                     scopes = self._scope_matches(path)
                     if len(scopes) == 1:
                         exact_scope = scopes[0]
                         if on_status:
                             on_status('Checking the scan and Windows registrations…')
-                        reply = removal_reply(exact_scope, contents=True, offline=True)
+                        reply = removal_reply(exact_scope, contents=True, offline=offline)
                         self.last_timings['status'] = 'removal_inventory'
                         return self._finish(submitted_question, reply, started, None if streamed else on_token)
                 if purpose_request:
@@ -2636,9 +2730,11 @@ class DriveAssistant:
                     if kind == 'list_contents':
                         return finish(self._direct_contents(item))
                     if kind == 'clarify_change':
-                        return finish(f"Do you want to move `{target}` to another location, free up disk space, or make another change?")
-                    return finish(self._relocation_advice(item, plan['args'].get('destination'),
-                                                          question, deadline))
+                        self.last_timings['status'] = 'subject_clarification'
+                        return finish(f"What change are you considering for `{item['path']}`?")
+                    destination = plan['args'].get('destination')
+                    self._last_relocation = {'source': item['path'], 'destination': destination}
+                    return finish(self._relocation_advice(item, destination, question, deadline))
                 if kind in REMOVAL_GOALS:
                     area = chosen_path or (scope if requested_scope else None)
                     if not area and len(references) == 1:

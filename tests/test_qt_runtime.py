@@ -104,9 +104,11 @@ class QtRuntimeTests(unittest.TestCase):
         ]
         Chat.add_cleanup_actions(panel, suggestions, delete)
         actions = panel._insert_action.call_args_list
-        self.assertEqual([call.args[0] for call in actions], ['Show in Explorer', 'Open Installed apps'])
-        for call in actions:
+        self.assertEqual([call.args[0] for call in actions], ['Show in Explorer', 'Open Installed apps', 'Show in tree'])
+        for call in actions[:2]:
             call.args[1]()
+        actions[2].args[1]()
+        panel.window._select_tree_path.assert_called_once_with(r'C:\App')
         panel.window._reveal_path.assert_called_once_with(r'C:\App\Cache')
         panel.window._open_settings.assert_called_once_with('ms-settings:appsfeatures')
         delete.assert_not_called()
@@ -353,7 +355,15 @@ class QtRuntimeTests(unittest.TestCase):
             self.assertEqual(text.count("Open Installed apps"), 2)
             self.assertIn("(200 MB)  ·  Open Installed apps", text)
             self.assertTrue(text.rstrip().endswith("Second app impact."))
-            self.assertEqual([record[1] for record in chat._chat_actions.values()], list(paths))
+            self.assertIn("(200 MB)  ·  Open Installed apps  ·  Show in tree", text)
+            self.assertIn("(100 MB)  ·  Open Installed apps  ·  Show in tree", text)
+            self.assertEqual([record[1] for record in chat._chat_actions.values()], [paths[0], paths[0], paths[1], paths[1]])
+            from PySide6.QtCore import QUrl
+            tree_actions = list(chat._chat_actions)[1::2]
+            with patch.object(window, '_select_tree_path') as reveal:
+                for key in tree_actions:
+                    chat._activate_chat_action(QUrl(key))
+                self.assertEqual([call.args[0] for call in reveal.call_args_list], list(paths))
             chat.set_reply_context(None, [{"question": "show more deletion items", "label": "View more"}])
             self.assertEqual(chat.actions.count(), 0)
             self.assertTrue(chat.transcript.toPlainText().rstrip().endswith("View more"))
@@ -546,6 +556,36 @@ class QtRuntimeTests(unittest.TestCase):
             self.assertEqual(chat.findChild(QLabel, "composerHint").text(), "Hold Alt to mention path")
             chat.finish_reply("Done.")
             provider.assert_not_called()
+        finally:
+            window.close()
+            app.processEvents()
+
+    def test_cleanup_ai_progress_remains_visible_and_stop_keeps_the_review(self):
+        from sage.ui.application import SageController
+        from sage.ui.qt_application import QtApplication
+
+        app = QApplication.instance() or QApplication([])
+        with patch.object(SageController, '_warm_ai'), patch.object(QtApplication, '_load_volumes'):
+            window = QtApplication()
+        try:
+            chat = window.assistant_panel
+            chat.begin_reply()
+            chat.append_reply("Verified cleanup list.")
+            chat.set_status("Local AI is adding explanations: 0 of 2 ready.")
+            self.assertFalse(chat.cleanup_progress.isHidden())
+            self.assertIn("0 of 2", chat.cleanup_progress.text())
+            chat.reset_reply()
+            self.assertIn("Verified cleanup list.", chat.transcript.toPlainText())
+            chat.append_reply("Verified cleanup list. First impact explanation.")
+            chat.set_status("Local AI is adding explanations: 1 of 2 ready.")
+            self.assertIn("1 of 2", chat.cleanup_progress.text())
+            chat.reset_reply()  # Stop can arrive between reset and replacement.
+            chat.finish_reply("Answer stopped.")
+            answer = chat.transcript.toPlainText()
+            self.assertIn("Verified cleanup list. First impact explanation.", answer)
+            self.assertIn("AI explanations stopped", answer)
+            self.assertTrue(chat.cleanup_progress.isHidden())
+            self.assertTrue(chat.send.isEnabled())
         finally:
             window.close()
             app.processEvents()

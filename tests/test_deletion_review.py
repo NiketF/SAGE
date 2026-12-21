@@ -623,7 +623,7 @@ class DeletionReviewTests(unittest.TestCase):
         names = {'Program Files (x86)/NVIDIA Corporation/Control Center/control.exe': 30,
                  'Program Files (x86)/NVIDIA Corporation/Device Driver/device.sys': 20}
         report = self.review(names, vendor, drive='C:', apps=apps)
-        self.assertEqual(report['target']['verdict'], 'Needs review')
+        self.assertEqual(report['target']['verdict'], 'Keep')
         by_path = {row['path']: row for row in report['items']}
         optional = by_path[vendor + r'\Control Center']
         driver = by_path[vendor + r'\Device Driver']
@@ -638,6 +638,28 @@ class DeletionReviewTests(unittest.TestCase):
             options = tools._optional_applications(vendor, None, applications=apps)
         self.assertEqual([option['name'] for option in options], ['Vendor Control Center'])
         self.assertFalse(tools._uninstall_actions)
+
+    def test_graphics_suite_root_is_not_a_cleanup_candidate_even_when_registered(self):
+        root = r'C:\ProgramData\Packages\NVIDIA App'
+        cache = root + r'\Downloads'
+        names = {'ProgramData/Packages/NVIDIA App/Downloads/archive.zip': 40,
+                 'ProgramData/Packages/NVIDIA App/notes.txt': 10,
+                 'Users/Ada/Documents/NVIDIA App/notes.txt': 20}
+        app = {'name': 'NVIDIA App', 'location': root, 'location_verified': True,
+               'uninstall_available': True, 'uninstall_string': 'fixture'}
+        with patch.dict('os.environ', {'SystemRoot': r'C:\Windows', 'ProgramData': r'C:\ProgramData'}):
+            for apps in ([app], []):
+                report = self.review(names, r'C:\ProgramData', drive='C:', apps=apps, shortlist=True,
+                                     all_entries=True, include_ranked=True)
+                paths = {row['path'] for row in report['directory_reviews'] + report['ranked_cleanup']}
+                self.assertNotIn(root, paths)
+                self.assertNotIn(r'C:\ProgramData\Packages', paths)
+                self.assertIn(cache, paths)
+            specific = self.review(names, root, drive='C:', apps=[app])
+            self.assertEqual(specific['target']['verdict'], 'Keep')
+            self.assertFalse(specific['target']['app_review'])
+            self.assertNotEqual(ToolRegistry._removal_assessment(
+                r'C:\Users\Ada\Documents\NVIDIA App')['category'], 'container_review_children')
 
     def test_shared_install_root_and_registered_service_do_not_offer_uninstall(self):
         path = r'E:\Mixed\Editor'
@@ -931,6 +953,147 @@ class DeletionReviewTests(unittest.TestCase):
         self.assertNotIn(driver, reply)
         self.assertEqual([(row.path, row.action) for row in assistant.last_suggestions], [(app, 'review_app')])
 
+    def test_ranked_cleanup_discovers_unregistered_service_and_projects_not_hardware(self):
+        from sage.platform.windows.hardware import HardwareSnapshot
+
+        scope = r'C:\ProgramData'
+        service_folder = scope + r'\Mixed\Optional'
+        hardware_folder = scope + r'\Mixed\Device'
+        project = scope + r'\Mixed\Project'
+        driver_folder = scope + r'\Mixed\Driver'
+        device_image = hardware_folder + r'\helper.exe'
+        services = [(service_folder + r'\worker.exe', 'FixtureUpdater', 0x10),
+                    (device_image, 'FixtureHardware', 0x10),
+                    (driver_folder + r'\bootstrap.exe', 'FixtureDriver', 1)]
+        hardware = HardwareSnapshot(
+            {device_image.casefold(): (device_image, 'FixtureHardware', 'fixture device', 'device service')},
+            (device_image.casefold(),), True)
+        assistant = DriveAssistant(scan({
+            'ProgramData/Mixed/Optional/worker.exe': 800,
+            'ProgramData/Mixed/Device/helper.exe': 2000,
+            'ProgramData/Mixed/Driver/bootstrap.exe': 3000,
+            'ProgramData/Mixed/Project/assets/work.dat': 600,
+            'ProgramData/Mixed/Project/pyproject.toml': 20,
+            'ProgramData/Mixed/Secret/run/needed.dat': 4000,
+        }, drive='C:'))
+        self.store.record(scope, reason='Review children separately', source='fixture')
+        self.store.record(scope + r'\Mixed\Secret\run\needed.dat', reason='Required data', source='fixture')
+        with patch.object(assistant.client, 'runtime_state', return_value='Offline'), \
+             patch.object(assistant, '_sensitive_store', return_value=self.store), \
+             patch.object(assistant.evidence, '_installed_applications', return_value=[]), \
+             patch('sage.services.deletion_review.registered_service_images', return_value=(services, True)), \
+             patch('sage.services.deletion_review.hardware_snapshot', return_value=hardware), \
+             patch('sage.services.deletion_review.version_info', return_value={
+                 'ProductName': 'Example Tool', 'CompanyName': 'Fixture Publisher',
+                 'FileDescription': 'Checks for updates'}):
+            reply = assistant.ask(fr'What can I delete inside "{scope}"?')
+        self.assertIn(service_folder, reply)
+        self.assertIn('may stop receiving updates', reply)
+        self.assertIn('Review this item before deleting it', reply)
+        self.assertIn(project, reply)
+        self.assertLess(reply.index(service_folder), reply.index(project))
+        self.assertNotIn(hardware_folder, reply)
+        self.assertNotIn(driver_folder, reply)
+        self.assertNotIn(scope + r'\Mixed\Secret', reply)
+        self.assertNotIn(f'`{scope}\\Mixed` (', reply)
+        self.assertFalse(assistant.last_suggestions)
+
+    def test_mixed_c_tree_shows_whole_reviewable_branches_and_streams_after_listing(self):
+        scope = r'C:\Projects'
+        kept = scope + r'\Mixed\Nested\needed.dat'
+        whole = scope + r'\Mixed\OpenProject'
+        self.store.record(kept, reason='Required data', source='fixture')
+        events = []
+
+        def respond(payload):
+            required = payload['format']['required']
+            if required == ['goal']:
+                data = {'goal': 'cleanup_inventory'}
+            else:
+                assert events[0][0] == 'list'
+                items = json.loads(payload['messages'][-1]['content'])['items']
+                self.assertEqual([item['path'] for item in items.values()], [whole])
+                data = {key: 'You could lose your local project files.' for key in items}
+            return {'message': {'content': json.dumps(data)}}
+
+        result = scan({'Projects/Mixed/Nested/needed.dat': 500,
+                       'Projects/Mixed/OpenProject/pyproject.toml': 10,
+                       'Projects/Mixed/OpenProject/assets/image.png': 200}, drive='C:')
+        assistant = DriveAssistant(result, OllamaClient(transport=respond))
+        with patch.object(assistant, '_sensitive_store', return_value=self.store), \
+             patch.object(assistant.evidence, '_installed_applications', return_value=[]), \
+             patch('sage.services.deletion_review.registered_service_images', return_value=([], True)):
+            reply = assistant.ask(fr'What can I delete inside "{scope}"?',
+                                  on_token=lambda text: events.append(('list', text)),
+                                  on_reset=lambda: events.append(('reset', '')),
+                                  on_status=lambda text: events.append(('ai', text)) if text.startswith(('Local AI', 'AI explanations')) else None)
+        self.assertEqual([row['path'] for row in assistant.listed], [whole])
+        self.assertNotIn('needed.dat', reply)
+        self.assertNotIn(f'`{scope}\\Mixed` (', reply)
+        self.assertIn('Review before removal', reply)
+        self.assertIn('could lose your local project files', reply)
+        self.assertFalse(assistant.last_suggestions)
+        self.assertNotIn('could lose your local project files', events[0][1])
+        statuses = [text for kind, text in events if kind == 'ai']
+        self.assertIn('0 of 1 ready', statuses[0])
+        self.assertIn('1 of 1', statuses[-1])
+
+    def test_cleanup_shortlist_includes_app_data_and_splits_protected_subtrees(self):
+        scope = r'C:\Users'
+        profile = scope + r'\Ada\AppData\Local'
+        database_app = profile + r'\LocalSearch'
+        project = profile + r'\Mixed\Work'
+        keep = profile + r'\Mixed\Deep\Critical\bound.dat'
+        optional = profile + r'\Programs\Optional'
+        services = [(keep, 'FixtureDriver', 1),
+                    (optional + r'\helper.exe', 'OptionalUpdater', 16)]
+        assistant = DriveAssistant(scan({
+            'Users/Ada/AppData/Local/LocalSearch/index.sqlite3': 2400,
+            'Users/Ada/AppData/Local/LocalSearch/state/extra.sqlite3': 400,
+            'Users/Ada/AppData/Local/Mixed/Work/pyproject.toml': 2,
+            'Users/Ada/AppData/Local/Mixed/Work/assets/example.bin': 189,
+            'Users/Ada/AppData/Local/Mixed/Deep/Critical/bound.dat': 5500,
+            'Users/Ada/AppData/Local/Mixed/Deep/other.bin': 350,
+            'Users/Ada/AppData/Local/Mixed/Deep/ServiceState/service.db': 6200,
+            'Users/Ada/AppData/Local/Programs/Optional/helper.exe': 480,
+            'Users/Ada/AppData/Local/Programs/Optional/tools/driver.js': 20,
+        }, drive='C:'))
+        with patch.dict('os.environ', {'SystemRoot': r'C:\Windows'}), \
+             patch.object(assistant.client, 'runtime_state', return_value='Offline'), \
+             patch.object(assistant, '_sensitive_store', return_value=self.store), \
+             patch.object(assistant.evidence, '_installed_applications', return_value=[]), \
+             patch('sage.services.deletion_review.registered_service_images', return_value=(services, True)), \
+             patch('sage.services.deletion_review.windows_service_data_paths',
+                   return_value=(profile + r'\Mixed\Deep\ServiceState',)), \
+             patch('sage.services.deletion_review.version_info', return_value={}):
+            reply = assistant.ask(fr'What can be removed from "{scope}"?')
+        paths = [row['path'] for row in assistant.listed]
+        self.assertEqual(paths, [database_app, optional, profile + r'\Mixed\Deep\other.bin', project])
+        self.assertEqual(len(paths), len(set(paths)))
+        self.assertIn('Review this item before deleting it.', reply)
+        self.assertNotIn(keep, reply)
+        self.assertNotIn("ServiceState", reply)
+        self.assertFalse(assistant.last_suggestions)
+
+    def test_cleanup_shortlist_omits_windows_service_data_and_its_parents(self):
+        assistant = DriveAssistant(scan({
+            'ProgramData/Microsoft/Search/Data/state.edb': 4000,
+            'ProgramData/Microsoft/Windows/AppRepository/apps.db': 3000,
+            'ProgramData/Microsoft/Windows Defender/Scans/state.db': 2000,
+            'ProgramData/OptionalTool/settings.json': 100,
+        }, drive='C:'))
+        with patch.dict('os.environ', {'SystemRoot': r'C:\Windows', 'ProgramData': r'C:\ProgramData'}), \
+             patch.object(assistant.client, 'runtime_state', return_value='Offline'), \
+             patch.object(assistant, '_sensitive_store', return_value=self.store), \
+             patch.object(assistant.evidence, '_installed_applications', return_value=[]), \
+             patch('sage.services.deletion_review.registered_service_images', return_value=([], True)), \
+             patch('sage.services.deletion_review.windows_service_data_paths',
+                   return_value=(r'C:\ProgramData\Microsoft\Search\Data',)):
+            reply = assistant.ask(r'What can be removed from C:\ProgramData?')
+        self.assertEqual([row['path'] for row in assistant.listed], [r'C:\ProgramData\OptionalTool'])
+        self.assertNotIn(r'C:\ProgramData\Microsoft', reply)
+        self.assertFalse(assistant.last_suggestions)
+
     def test_scoped_chat_offers_only_verified_browser_cache_for_direct_clearing(self):
         scope = r'C:\Users\Ada\AppData\Local'
         cache = scope + r'\Google\Chrome\User Data\Default\Cache'
@@ -939,7 +1102,15 @@ class DeletionReviewTests(unittest.TestCase):
             'Users/Ada/AppData/Local/Google/Chrome/User Data/Default/Cache/data_0': 50 * 1024**2,
             'Users/Ada/AppData/Local/Google/Chrome/User Data/Other/Cache/login data': 75 * 1024**2,
         }, drive='C:'))
+        from dataclasses import replace
+
+        guid = '\\\\?\\volume{99999999-9999-9999-9999-999999999999}\\'
+        assistant.result.volume = replace(assistant.result.volume, volume_guid=guid)
         with patch.dict('os.environ', {'SystemRoot': r'C:\Windows'}), \
+             patch('sage.platform.windows.volume_identity.volume_guid', return_value=guid), \
+             patch('sage.services.sensitive_store.volume_guid', return_value=guid), \
+             patch('sage.services.sensitive_store.volume_mount_point', return_value='C:\\'), \
+             patch('sage.services.deletion_review.wrp_file_probe', return_value=lambda path: False), \
              patch.object(assistant.client, 'runtime_state', return_value='Offline'), \
              patch.object(assistant, '_sensitive_store', return_value=self.store), \
              patch.object(assistant.evidence, '_installed_applications', return_value=[]), \

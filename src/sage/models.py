@@ -35,6 +35,7 @@ class VolumeInfo:
     drive: str
     label: str
     filesystem: str
+    volume_guid: str | None = None
 
     @property
     def display_name(self) -> str:

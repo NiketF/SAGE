@@ -6,6 +6,7 @@ An absent catalog entry is a review item, never a safety clearance.
 from __future__ import annotations
 
 import ntpath
+import os
 import re
 import sqlite3
 from time import monotonic
@@ -14,18 +15,52 @@ from collections import defaultdict
 from pathlib import Path
 
 from .known_folders import describe
+from .evidence import format_bytes
 from .cleanup import (
     contains_credentials, contains_software_payload, credential_path, direct_cache_allowed, verified_cache_records,
 )
-from .driver_protection import contains_driver_files, driver_related
+from .driver_protection import contains_driver_files, driver_related, driver_suite_container
 from ..platform.windows.delete_access import (
     personal_folders, personal_storage_path, recycle_bin_path, registered_service_images, windows_system_path,
+    wrp_file_probe, windows_service_data_paths,
 )
+from ..platform.windows.hardware import hardware_snapshot
 from .profile import version_info
 from .eligibility import operation_for, review_files
+from .protection_review import collect_wrp
+from .sensitive_store import VolumeIdentityMismatch, catalog_rows
 
 PAGE_SIZE = 24
 _ALL_PROTECTED = 'All files and subfolders found in this folder’s hierarchy are protected by SAGE’s cleanup policy.'
+
+
+def distinct_branches(rows):
+    """Prefer one whole-folder review without burying a verified descendant."""
+    def parents(path):
+        while (parent := ntpath.dirname(path)) != path:
+            yield parent
+            path = parent
+
+    verified = {key for key, row in rows.items() if row.get('review_route') and row['verdict'] != 'Keep'}
+    spans_verified = {parent for key in verified for parent in parents(key)}
+    whole_reviews = {key for key, row in rows.items()
+                     if row.get('whole_branch_review') and key not in spans_verified}
+    return {key: row for key, row in rows.items()
+            if not (key in spans_verified and row['verdict'] == 'Needs review'
+                    and (row.get('directory_review') or row.get('kind') == 'folder'))
+            and not any(parent in whole_reviews for parent in parents(key))}
+
+
+def branch_facts(evidence, row, personal):
+    """Resolve purpose and impact only for a visible shortlist row."""
+    if 'branch_frn' not in row or row.get('review_impact'):
+        return row
+    purpose, impact = _role(evidence, {'path': row['path'], 'frn': row['branch_frn'], 'kind': row['kind']})
+    is_personal = personal_storage_path(row['path'], personal)
+    if is_personal:
+        impact = 'Removing it loses the local copy. Check your backup first.'
+    row.update(review_purpose=purpose, review_impact=impact, personal_review=is_personal)
+    return row
 
 
 def deletion_item_text(row, number=None):
@@ -40,7 +75,10 @@ def deletion_item_text(row, number=None):
     if row.get('direct_cleanup'):
         return f'{prefix}**{path} ({size})**\n\nYou can permanently clear the cache contents.'
     if row.get('personal_review') or row.get('directory_review'):
-        return f'{prefix}**{path} ({size})**\n\nReview before removal. {row["review_impact"]}'
+        detail = ' '.join(filter(None, (row.get('review_purpose'), row['review_impact'], row.get('review_explanation'))))
+        label = ('Review this item before deleting it.' if row.get('review_purpose')
+                 and not row['review_purpose'].startswith('Project folder:') else 'Review before removal.')
+        return f'{prefix}**{path} ({size})**\n\n{label} {detail}'
     if verdict == 'Keep':
         if row.get('recycle'):
             decision = 'Keep the Recycle Bin folder. Empty it through Windows to discard its contents.'
@@ -71,7 +109,7 @@ _PROJECT_MARKERS = {
 }
 
 
-def catalog_snapshot(store):
+def catalog_snapshot(store, volume=None):
     """Read an existing catalog without creating it or changing SQLite state."""
     if store is None:
         return [], False
@@ -86,7 +124,11 @@ def catalog_snapshot(store):
     try:
         with closing(sqlite3.connect(catalog_path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
             conn.row_factory = sqlite3.Row
-            return [dict(row) for row in conn.execute('SELECT path, reason, source FROM sensitive_items')], True
+            if volume is not None:
+                return catalog_rows(conn, volume.drive, scan_guid=volume.volume_guid), True
+            return catalog_rows(conn), True
+    except VolumeIdentityMismatch:
+        raise
     except (OSError, sqlite3.Error):
         return [], False
 
@@ -331,7 +373,7 @@ def review_service_snapshot(evidence):
 def review_contents(evidence, scope, policy_for, *, store=None, apps=None, services=None,
                     offset=0, limit=PAGE_SIZE, changes=None, include_ranked=False, exclude_kept=False,
                     all_entries=False, cleanup_candidates=(), cancelled=lambda: False, on_status=None,
-                    cache_candidates_only=False):
+                    cache_candidates_only=False, wrp_probe=None, shortlist=False):
     """Review target and direct children; descendants remain separate review scopes.
 
     All direct entries, including hard links and small files, are reachable by
@@ -342,6 +384,12 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
         return {'error': item['error'], 'read_only': True}
     if changes and changes.affected(item['path']):
         return {'error': 'This location changed after the scan. Refresh before reviewing its contents.', 'read_only': True}
+    volume = evidence.result.volume
+    if volume.volume_guid is not None:
+        from ..platform.windows.volume_identity import volume_guid
+        if volume_guid(volume.drive) != volume.volume_guid:
+            return {'error': 'This drive no longer matches the scanned volume. Scan it again before reviewing removal.',
+                    'read_only': True}
     current = item['frn']
     visited = set()
     while current != evidence.result.root_frn and current not in visited:
@@ -354,17 +402,21 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
         current = record.parent_frn
     if on_status:
         on_status('Checking recorded restrictions, applications and Windows services…')
-    catalog, catalog_available = catalog_snapshot(store)
+    try:
+        catalog, catalog_available = catalog_snapshot(store, volume)
+    except VolumeIdentityMismatch:
+        return {'error': 'This drive no longer matches the scanned volume. Scan it again before reviewing removal.',
+                'read_only': True}
     # A persisted restriction may describe a prior scan or an uninstalled app.
     # Resolve catalog paths through retained children without inspect's global
     # fallback; absent records must not become invented scanned descendants.
-    def retained(path, *, skip_links=False):
+    def retained_frn(path, *, skip_links=False):
         normalized = ntpath.normcase(ntpath.normpath(path))
         root = ntpath.normcase(evidence.result.volume.drive + '\\')
         if normalized == root.rstrip('\\') or normalized == root:
-            return True
+            return evidence.result.root_frn
         if not normalized.startswith(root):
-            return False
+            return None
         current = evidence.result.root_frn
         records = evidence.result.records
         for part in normalized[len(root):].split('\\'):
@@ -372,19 +424,48 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
                             if frn in records and records[frn].name.casefold() == part
                             and frn not in evidence.result.unresolved_frns), None)
             if current is None:
-                return False
+                return None
             if skip_links and records[current].attributes & 0x400:
-                return False
-        return True
+                return None
+        return current
+
+    def retained(path, *, skip_links=False):
+        return retained_frn(path, skip_links=skip_links) is not None
     relevant_catalog = [row for row in catalog if evidence.within(row['path'], item['path']) or evidence.within(item['path'], row['path'])]
-    catalog = [row for row in relevant_catalog if retained(row['path'])]
+    catalog = [row for row in relevant_catalog if retained(row['path'])
+               and row.get('identity_status') not in {'unbound_legacy', 'unverified_volume'}]
     unverified_catalog = len(relevant_catalog) - len(catalog)
     applications = apps if apps is not None else evidence._installed_applications(full=True)
     registrations, services_complete = services if services is not None else review_service_snapshot(evidence)
     service_types = {(image, name): types[0] for image, name, *types in registrations if types}
     within = evidence.within
+    # The exact data roots can be elsewhere on the system. Keep the existing
+    # Defender location as a conservative fallback if its registry key is unreadable.
+    active_windows = os.environ.get('SystemRoot') or os.environ.get('WINDIR') or 'C:\\Windows'
+    system_drive = ntpath.splitdrive(active_windows)[0]
+    program_data = os.environ.get('ProgramData') or ntpath.join(system_drive + '\\', 'ProgramData')
+    program_files = os.environ.get('ProgramFiles') or ntpath.join(system_drive + '\\', 'Program Files')
+    system_data_roots = (*windows_service_data_paths(),
+                         ntpath.join(program_data, 'Microsoft', 'Windows Defender'),
+                         ntpath.join(program_data, 'Microsoft', 'Windows'),
+                         ntpath.join(program_files, 'WindowsApps'))
+    hardware = hardware_snapshot()
     secondary = not windows_system_path(evidence.result.volume.drive + '\\', include_ancestors=True)
     verified_apps = [app for app in applications if app.get('location_verified') and app.get('location')]
+    wrp = {'state': 'not_checked', 'files_checked': 0}
+    wrp_covered = set()
+    native_probe = wrp_probe if wrp_probe is not None else wrp_file_probe()
+    check_wrp = os.name == 'nt' or native_probe is not None
+    if check_wrp and (include_ranked or cleanup_candidates or offset == 0):
+        if on_status:
+            on_status('Checking Windows Resource Protection for scanned files…')
+        preferred = [candidate.path for candidate in cleanup_candidates if within(candidate.path, item['path'])]
+        preferred.extend(app['location'] for app in verified_apps if within(app['location'], item['path']))
+        try:
+            native, wrp_covered, wrp = collect_wrp(evidence, item, preferred, native_probe, cancelled)
+        except InterruptedError:
+            return {'error': 'The cleanup review was stopped.', 'read_only': True}
+        catalog.extend(native)
     # Resolve ownership in path-depth time instead of rescanning every
     # registration for every document. Keep duplicate registrations.
     installs = defaultdict(list)
@@ -404,6 +485,23 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
             if parent == path:
                 return
             path = parent
+
+    # A Win32 service image gives us a narrow, observed place to look for
+    # unregistered software. Never infer the installation root above it.
+    service_folders = {}
+    if include_ranked and all_entries and not cache_candidates_only and not secondary:
+        for image, name, *_ in registrations:
+            kind = service_types.get((image, name))
+            folder = ntpath.dirname(image)
+            if (not kind or not kind & 0x30 or kind & 0x0b or not within(folder, item['path'])
+                    or ntpath.splitext(image)[1].casefold() != '.exe'
+                    or windows_system_path(image) or hardware.match(folder)
+                    or not retained(image, skip_links=True)):
+                continue
+            key = ntpath.normcase(ntpath.normpath(folder))
+            owner = next((parent for parent in ancestors_of(key) if parent in installs), None)
+            if owner is None:
+                service_folders[key] = folder
 
     personal = personal_folders()
     cleanup_by_path = {ntpath.normcase(ntpath.normpath(candidate.path)): candidate
@@ -469,10 +567,12 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
         exact_apps = [app for app in owners if ntpath.normcase(ntpath.normpath(app['location'])) == path_key]
         nested_apps = [] if file or review_only else [app for app in verified_apps if within(app['location'], path)
                        and ntpath.normcase(ntpath.normpath(app['location'])) != path_key]
-        driver = (driver_related(path, *(owner['name'] for owner in owners), vendor_hints=False)
+        hardware_component = hardware.match(path)
+        driver = (bool(hardware_component)
+                  or driver_related(path, *(owner['name'] for owner in owners), vendor_hints=False)
                   or ('installer2' in parts and driver_related(path)))
         application_area = policy['category'] == 'application_removal_review'
-        if application_area or exact_apps:
+        if application_area or exact_apps or include_ranked:
             driver = driver or any((service_types.get((image, name)) or 0) & 0x0b
                                    or driver_related(image, name, vendor_hints=False) for image, name in dependencies)
         package_area = parts[:2] == ['program files', 'windowsapps']
@@ -483,7 +583,8 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
             )
             or parts[:3] == ['programdata', 'microsoft', 'windows defender']
         )
-        if ((exact_apps or (application_area and dependencies)) and not driver and not entry.get('is_reparse_point')
+        if ((exact_apps or (dependencies and (application_area or path_key in service_folders)))
+                and not driver and not entry.get('is_reparse_point')
                 and not (package_area or shared_runtime or managed or own or nested or sensitive_windows)):
             driver = contains_driver_files(evidence.result, entry['frn'], vendor_hints=False)
         synced = any(part == 'onedrive' or part.startswith('onedrive - ') for part in parts)
@@ -497,14 +598,17 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
         recycle = recycle_bin_path(path)
         credential = (credential_path(path) or bool(
             cleanup and entry['kind'] == 'folder' and contains_credentials(evidence.result, entry['frn'])))
+        system_data = (not review_only
+                       and any(within(path, root) or within(root, path) for root in system_data_roots))
         protected = (driver or credential or own or nested or managed or shared_runtime or sensitive_windows or recycle
+                     or system_data
                      or policy['category'] == 'system_managed' or package_area)
         software_products = set()
         software_services = []
         app_publisher = (exact_apps[0].get('publisher') or '').strip().casefold() if len(exact_apps) == 1 else ''
         if (dependencies and not protected and not personal_data and entry['kind'] == 'folder'
                 and not entry.get('is_reparse_point') and not windows_system_path(path)
-                and (exact_apps or application_area and not secondary)):
+                and (exact_apps or application_area and not secondary or path_key in service_folders)):
             for image, name in dependencies:
                 service_type = service_types.get((image, name))
                 if service_type is not None and not service_type & 0x30:
@@ -526,22 +630,28 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
             services_complete and len(exact_apps) == len(owners) == 1 and not nested_apps
             and bool(dependencies) and len(software_services) == len(dependencies)
             and bool(app_publisher)
+            and (hardware.service_ownership is None
+                 or hardware.services_owned_by(path, [name for _, name in dependencies]))
             and exact_apps[0].get('uninstall_available') and exact_apps[0].get('uninstall_string')
         )
         linked = entry.get('is_reparse_point')
         registered = (len(exact_apps) == len(owners) == 1 and not nested_apps
                       and entry['kind'] == 'folder' and exact_apps[0].get('uninstall_available')
                       and exact_apps[0].get('uninstall_string'))
+        service_review = bool(dependencies) and len(software_services) == len(dependencies)
         blocked = (protected or '.git' in parts or (software_on_secondary and not optional_service_app)
-                   or len(software_services) != len(dependencies))
+                   or (bool(dependencies) and not service_review))
         cache = (candidate and not (blocked or linked or personal_data or synced or dependencies or nested_apps)
                  and direct_cache_allowed(candidate) and catalog_available is not False
                  and services_complete and evidence.result.sizes_complete
+                 and (not check_wrp or entry['frn'] in wrp_covered)
+                 and (os.name != 'nt' or volume.volume_guid is not None)
                  and not any(within(path, row['path']) for row in catalog
                              if policy_for(row['path'])['category'] != 'container_review_children')
                  and verified_cache_records(evidence.result, entry['frn']))
+        suite_container = not file and driver_suite_container(parts)
         operation = operation_for(
-            protected=blocked, linked=linked, personal=personal_data or synced,
+            protected=blocked or suite_container, linked=linked, personal=personal_data or synced,
             has_services=bool(dependencies), service_app=optional_service_app,
             registered=registered, owned=bool(owners), cache=cache, managed_cleanup=cleanup,
             container=policy['category'] == 'container_review_children')
@@ -598,6 +708,12 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
                 impact = 'Removing these files can disrupt Microsoft Defender and leave the PC without its normal protection.'
             else:
                 impact = 'Removing these Windows files can stop a Windows feature from working.'
+        elif system_data and entry['kind'] not in {'drive'}:
+            role = 'This location is part of, or contains, Windows-managed application or service data.'
+            impact = 'Removing it can disrupt Windows features or security. Keep it in place.'
+        elif suite_container:
+            role = 'This is a graphics software suite folder.'
+            impact = 'Keep the whole folder in place. Review eligible subfolders individually.'
         elif synced:
             role = 'The path suggests a OneDrive folder. The scan does not verify current sync state.'
             impact = 'Deleting a synced item can remove it from other devices. Check sync and use OneDrive Free up space if you want to keep the online copy.'
@@ -617,9 +733,11 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
                 impact = 'Removing its files directly could break any software that uses them.'
             impact += ' No supported uninstall route was verified for this folder.'
 
-        if driver:
+        if driver and entry['kind'] != 'drive':
             status = 'Keep for device support'
-            role = 'The path, file type or app registration indicates a driver, driver package or related data.'
+            role = ('Windows device or service records link this item to hardware.'
+                    if hardware_component else
+                    'The path, file type or app registration indicates a driver, driver package or related data.')
             impact = 'Removing these files can affect device features, updates or driver recovery. Leave them in place.'
             if own:
                 impact += ' ' + ' '.join(row['reason'].rstrip('.') + '.' for row in own)
@@ -714,14 +832,14 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
     children.sort(key=order)
     offset = max(0, int(offset))
     limit = max(1, min(int(limit), PAGE_SIZE))
-    if all_entries:
+    if all_entries and not shortlist:
         limit = len(children)
     rows = []
     checked = {}
     direct_operations = {}
     unresolved = 0
     page_end = offset
-    scan_limit = limit * 4 if exclude_kept else limit
+    scan_limit = 0 if shortlist else limit * 4 if exclude_kept else limit
     for frn in children[offset:offset + scan_limit]:
         if cancelled():
             return {'error': 'The cleanup review was stopped.', 'read_only': True}
@@ -740,9 +858,9 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
                 rows.append(row)
                 if len(rows) == limit:
                     break
-    next_offset = page_end if page_end < len(children) else None
+    next_offset = page_end if not shortlist and page_end < len(children) else None
     all_protected = False
-    if (all_entries and item['kind'] == 'folder' and children and offset == 0
+    if (not shortlist and all_entries and item['kind'] == 'folder' and children and offset == 0
             and next_offset is None and not unresolved and not evidence.result.skipped_records
             and all(verdict == 'Keep' for verdict in checked.values())):
         pending = list(children)
@@ -773,6 +891,7 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
         if not cache_candidates_only:
             candidate_paths.extend(path for _, path in _cleanup_route_locations(evidence))
             candidate_paths.extend(app['location'] for app in verified_apps)
+            candidate_paths.extend(service_folders.values())
         possible = {ntpath.normcase(ntpath.normpath(path)): path for path in candidate_paths}
         reviewed_by_path = {ntpath.normcase(row['path']): row for row in rows}
         for key, path in possible.items():
@@ -790,10 +909,9 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
                     continue
                 reviewed = explain(entry)
             if (reviewed['verdict'] == 'Removable with conditions' and reviewed['removal_route']
-                    or key in cleanup_by_path and reviewed['verdict'] == 'Needs review'):
+                    or reviewed['verdict'] == 'Needs review' and
+                    (key in cleanup_by_path or reviewed['software_review'] and all_entries)):
                 ranked.append(reviewed)
-        if ranked:
-            all_protected = False
     if (secondary and item['kind'] == 'folder' and (all_entries or target['verdict'] == 'Needs review')
             and not target.get('installed_owner') and not item.get('is_reparse_point')):
         excluded = {ntpath.normcase(row['path']) for row in ranked}
@@ -803,40 +921,53 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
         ]
     directory_reviews = []
     excluded_folders = set()
-    if include_ranked and all_entries and children and item['kind'] == 'folder':
+    whole_projects = set()
+    if not shortlist and include_ranked and all_entries and children and item['kind'] == 'folder':
         if on_status:
             on_status('Checking nested folders for system, service and device dependencies…')
         from .eligibility import directory_inventory
         restricted = {key for key, entries in restrictions.items()
                       if policy_for(entries[0]['path'])['category'] != 'container_review_children'}
         covered = {ntpath.normcase(row['path']) for row in ranked}
+        spans_verified = {parent for row in ranked if row['removal_route']
+                          for parent in ancestors_of(ntpath.normcase(row['path']))}
         contains_protected = {parent for path in (*service_images, *restricted, *installs)
                               for parent in ancestors_of(path)}
         try:
-            for folder, unsafe in directory_inventory(evidence.result, item['frn'], cancelled):
+            for folder, unsafe in directory_inventory(evidence.result, item['frn'], cancelled,
+                                                       separate=lambda path: policy_for(path)['category'] == 'container_review_children'):
                 path = evidence.result.path_for(folder.frn)
                 if not path:
                     continue
                 key = ntpath.normcase(path)
-                if unsafe or any(parent in restricted for parent in ancestors_of(key)):
+                if unsafe or hardware.match(path) or any(parent in restricted for parent in ancestors_of(key)):
                     excluded_folders.add(key)
                     continue
-                if (key in covered or key in contains_protected or (changes and changes.affected(path))
-                        or key in reviewed_by_path and not reviewed_by_path[key].get('personal_data')):
+                if key in covered or key in contains_protected or (changes and changes.affected(path)):
                     continue
                 if windows_system_path(path) or any(parent in installs for parent in ancestors_of(key)):
+                    continue
+                direct = evidence.result.children.get(folder.frn, ())
+                project = not secondary and key not in spans_verified and any(
+                    records[f].name.casefold() in _PROJECT_MARKERS for f in direct if f in records)
+                existing = reviewed_by_path.get(key)
+                if existing and not existing.get('personal_data'):
+                    if project and existing['verdict'] == 'Needs review':
+                        existing['whole_branch_review'] = True
+                        whole_projects.add(folder.frn)
                     continue
                 entry = evidence._entry(folder)
                 if 'error' in entry or explain(entry, review_only=True) != 'review':
                     continue
-                direct = evidence.result.children.get(folder.frn, ())
+                if project:
+                    whole_projects.add(folder.frn)
                 examples = [records[f].name for f in direct[:3] if f in records]
                 impact = f"Contains {len(direct):,} direct entries."
                 if examples:
                     impact += " Examples include " + ', '.join(examples) + "."
                 if any(records[f].name.casefold().endswith(('.exe', '.dll')) for f in direct if f in records):
                     impact += " Program files are present. Removing this folder may stop the software from opening or updating."
-                elif any(records[f].name.casefold() in _PROJECT_MARKERS for f in direct if f in records):
+                elif project:
                     impact += " Project files are present. You could lose local changes and build configuration."
                 elif direct:
                     impact += " You could lose the local copies and break apps or shortcuts that rely on this location."
@@ -844,20 +975,103 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
                     impact += " No children were recorded. An app may still expect this path to exist."
                 directory_reviews.append(dict(path=path, name=folder.name, allocated=entry.get('allocated_bytes'),
                     space=entry.get('allocated_display'), review_impact=impact, directory_review=True,
-                    verdict='Needs review', review_verdict='Needs review'))
+                    whole_branch_review=project, verdict='Needs review', review_verdict='Needs review'))
         except InterruptedError:
             return {'error': 'The cleanup review was stopped.', 'read_only': True}
-        if directory_reviews:
-            all_protected = False
+        ranked = [row for row in ranked if ntpath.normcase(row['path']) not in excluded_folders]
+    if shortlist and children and not windows_system_path(item['path']):
+        from .eligibility import review_branches
+
+        if on_status:
+            on_status('Separating cleanup candidates from protected branches.')
+        scan = evidence.result
+        # Resolve authoritative evidence to retained identities once. A newer
+        # path that is absent from the snapshot cannot protect an unrelated item.
+        exact_restrictions = set()
+        protected_paths = []
+        for row in catalog:
+            path = row['path']
+            if not within(path, item['path']):
+                continue
+            frn = retained_frn(path)
+            if frn is None or policy_for(path)['category'] == 'container_review_children':
+                continue
+            if records[frn].is_directory:
+                exact_restrictions.add(frn)
+            else:
+                protected_paths.append(path)
+        protected_paths.extend(system_data_roots)
+        protected_paths.extend(detail[0] for detail in hardware.components.values())
+        protected_paths.extend(image for (image, name), kind in service_types.items()
+                               if kind and kind & 0x0b)
+        protected_paths.extend(app['location'] for app in verified_apps
+                               if app.get('system_component') or app.get('no_remove') or app.get('child_or_update')
+                               or driver_related(app['location'], app['name'], vendor_hints=False))
+        # The installed OS is not a generic review branch. Its supported
+        # cleanup routes, if any, are already assessed above.
+        for frn in scan.children.get(scan.root_frn, ()):
+            path = scan.path_for(frn)
+            if path and (windows_system_path(path) or policy_for(path)['category'] == 'system_managed'
+                         or recycle_bin_path(path)):
+                protected_paths.append(path)
+        scope_path = item['path']
+        protected = {frn for path in protected_paths if within(path, scope_path)
+                     if (frn := retained_frn(path)) is not None}
+        boundaries = {frn for row in ranked if (frn := retained_frn(row['path'])) is not None}
+        separate = {frn for path in (*installs, *service_folders)
+                    if within(path, scope_path) and (frn := retained_frn(path)) is not None}
+
+        known_personal_roots = {ntpath.normcase(ntpath.normpath(path)) for path in personal}
+
+        def split(record):
+            path = scan.path_for(record.frn)
+            if not path:
+                return False
+            key = ntpath.normcase(ntpath.normpath(path))
+            if (record.frn in exact_restrictions or key in known_personal_roots
+                    or personal_storage_path(path, ()) and not personal_storage_path(ntpath.dirname(path), ())):
+                return True
+            parts = key.split('\\')[1:]
+            # Containers group independent apps or profiles. They are not a
+            # removable unit, even when nothing beneath them is system-critical.
+            profile_container = (len(parts) in (3, 4, 5) and parts[:1] == ['users']
+                                 and parts[2:3] == ['appdata']
+                                 and (len(parts) == 3
+                                      or len(parts) == 4 and parts[-1] in ('local', 'locallow', 'roaming')
+                                      or len(parts) == 5 and parts[-1] in ('programs', 'packages')))
+            return profile_container or policy_for(path)['category'] == 'container_review_children'
+
+        def hidden(record):
+            path = scan.path_for(record.frn)
+            return not path or (changes and changes.affected(path)) or not evidence._allocated(record) or (
+                policy_for(path)['category'] == 'system_managed' or shared_component(path)
+                or recycle_bin_path(path))
+
+        try:
+            branches = () if any(within(scope_path, path) for path in protected_paths) else review_branches(
+                scan, item['frn'], protected, boundaries, cancelled,
+                split=split, hidden=hidden, separate=separate | exact_restrictions)
+            for record in branches:
+                path = scan.path_for(record.frn)
+                allocated = evidence._allocated(record)
+                kind = 'folder' if record.is_directory else 'file'
+                directory_reviews.append({'path': path, 'name': record.name, 'allocated': allocated,
+                    'space': format_bytes(allocated), 'kind': kind, 'branch_frn': record.frn,
+                    'directory_review': True, 'verdict': 'Needs review', 'review_verdict': 'Needs review'})
+        except InterruptedError:
+            return {'error': 'The cleanup review was stopped.', 'read_only': True}
+    if ranked or directory_reviews:
+        all_protected = False
     reviews = []
-    if include_ranked and all_entries and children and not windows_system_path(item['path']):
+    if not shortlist and include_ranked and all_entries and children and not windows_system_path(item['path']):
         if on_status:
             on_status(f'{len(ranked)} cleanup or software candidates found. Checking nested files and projects…')
         blocked_roots = set(installs)
         blocked_roots.update(key for key, rows_for_path in restrictions.items()
                              if policy_for(rows_for_path[0]['path'])['category'] != 'container_review_children')
         try:
-            for record, impact in review_files(evidence, item['frn'], _PROJECT_MARKERS, personal, cancelled):
+            for record, impact in review_files(evidence, item['frn'], _PROJECT_MARKERS, personal, cancelled,
+                                               skip_roots=whole_projects if not secondary else frozenset()):
                 path = evidence.result.path_for(record.frn)
                 if (windows_system_path(path) or (changes and changes.affected(path))
                         or any(key in blocked_roots for key in ancestors_of(ntpath.normcase(path)))):
@@ -874,13 +1088,27 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
             return {'error': 'The cleanup review was stopped.', 'read_only': True}
         if reviews:
             all_protected = False
+    if volume.volume_guid is not None and volume_guid(volume.drive) != volume.volume_guid:
+        return {'error': 'This drive no longer matches the scanned volume. Scan it again before reviewing removal.',
+                'read_only': True}
+    protection_evidence = [
+        {'path': row['path'], 'source': row.get('source', 'catalog'), 'reason': row.get('reason', ''),
+         'volume_guid': volume.volume_guid}
+        for row in catalog[:PAGE_SIZE]
+    ]
+    protection_evidence.extend(
+        {'path': detail[0], 'source': 'windows_hardware', 'reason': detail[3],
+         'volume_guid': volume.volume_guid}
+        for key, detail in hardware.components.items() if within(key, item['path']) and retained(key)
+    )
     return {'directory_reviews': directory_reviews, 'excluded_folders': sorted(excluded_folders),
+            'protection_evidence': protection_evidence, 'wrp_coverage': wrp,
             'personal_reviews': reviews, 'scope': item['path'], 'target': target, 'ancestors': ancestors, 'items': rows,
             'ranked_cleanup': ranked,
             **({'ranked_protected_paths': [row['path'] for row in catalog
                   if policy_for(row['path'])['category'] != 'container_review_children']} if include_ranked else {}),
             'offset': offset, 'next_offset': next_offset, 'direct_count': len(children),
-            'all_entries': all_entries,
+            'all_entries': all_entries, 'shortlist': shortlist,
             'all_protected': all_protected,
             'page_end': min(page_end, len(children)), 'exclude_kept': exclude_kept,
             'skipped_scan_records': evidence.result.skipped_records,
@@ -1065,6 +1293,16 @@ def recommendation_explanation(row):
     return row['role'], row['impact']
 
 
+def protection_coverage_text(report):
+    state = report.get('wrp_coverage', {}).get('state')
+    if state == 'partial':
+        return ('Windows Resource Protection checks covered only part of this scan. '
+                'Items not flagged are not necessarily safe to delete.')
+    if state == 'unavailable':
+        return 'Windows Resource Protection could not be checked. Do not treat this list as deletion clearance.'
+    return ''
+
+
 def review_text(report):
     if 'error' in report:
         return report['error']
@@ -1086,6 +1324,8 @@ def review_text(report):
         lines.append('The sensitivity catalog is unavailable. Its absence does not establish safety. Known location rules and readable registrations still apply.')
     if not report['services_complete']:
         lines.append('Some service or driver registrations could not be read; dependency coverage is incomplete.')
+    if coverage := protection_coverage_text(report):
+        lines.append(coverage)
     if report['skipped_scan_records']:
         lines.append(f"The scan skipped {report['skipped_scan_records']} records. Missing contents are not proof that an item is empty or safe to remove.")
     if report['unverified_catalog_paths']:

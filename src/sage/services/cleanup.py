@@ -211,7 +211,13 @@ def verified_cache_records(result: ScanResult, frn: int) -> dict[str, int] | Non
 def check_live_cache(result: ScanResult, suggestion: CleanupSuggestion) -> dict[str, int]:
     """Refuse cache cleanup if any current item has a different scan identity."""
     from .retrieval import ScanEvidence
+    from ..platform.windows.volume_identity import volume_guid
 
+    def check_volume():
+        if result.volume.volume_guid is not None and volume_guid(result.volume.drive) != result.volume.volume_guid:
+            raise PermissionError('The drive no longer matches the scanned volume. Refresh before clearing it.')
+
+    check_volume()
     entry = ScanEvidence(result).inspect(suggestion.path)
     expected = verified_cache_records(result, entry['frn']) if 'frn' in entry else None
     if not expected or not direct_cache_allowed(suggestion):
@@ -231,6 +237,7 @@ def check_live_cache(result: ScanResult, suggestion: CleanupSuggestion) -> dict[
         if directory:
             with os.scandir(path) as entries:
                 pending.extend(child.path for child in entries)
+    check_volume()
     return verified
 
 

@@ -8,6 +8,7 @@ the install registration, not from a list of folder names.
 from __future__ import annotations
 
 import ctypes
+from functools import cache
 import json
 import ntpath
 import os
@@ -50,6 +51,30 @@ def windows_system_path(path: str, *, include_ancestors: bool = False) -> bool:
                ntpath.join((os.environ.get("SystemDrive") or "C:") + "\\", "Windows"))
     return (target == root or target.startswith(root + "\\") or
             include_ancestors and root.startswith(target + "\\"))
+
+
+def windows_service_data_paths() -> tuple[str, ...]:
+    """Read the data roots declared by the built-in security and search services."""
+    if os.name != "nt":
+        return ()
+    import winreg
+
+    paths = set()
+    for key, field in (
+        (r"SOFTWARE\Microsoft\Windows Defender", "ProductAppDataPath"),
+        (r"SOFTWARE\Microsoft\Windows Search", "DataDirectory"),
+    ):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as handle:
+                value, _ = winreg.QueryValueEx(handle, field)
+        except OSError:
+            continue
+        if isinstance(value, str):
+            path = ntpath.normpath(os.path.expandvars(value))
+            drive, tail = ntpath.splitdrive(path)
+            if drive and ntpath.isabs(path) and tail.strip("\\"):
+                paths.add(path)
+    return tuple(sorted(paths))
 
 
 def recycle_bin_path(path: str) -> bool:
@@ -315,14 +340,27 @@ def _owner(native: str) -> str | None:
             ctypes.WinDLL("kernel32").LocalFree(security)
 
 
-def _protected_file(path: str) -> bool:
+@cache
+def wrp_file_probe():
+    """Return the documented WRP file predicate, or None if unavailable."""
+    if os.name != "nt":
+        return None
     try:
-        sfc = ctypes.WinDLL("sfc")
-    except OSError:
-        return False
-    sfc.SfcIsFileProtected.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR]
-    sfc.SfcIsFileProtected.restype = wintypes.BOOL
-    return bool(sfc.SfcIsFileProtected(None, path))
+        check = ctypes.WinDLL("sfc").SfcIsFileProtected
+        check.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR]
+        check.restype = wintypes.BOOL
+    except (OSError, AttributeError):
+        return None
+
+    def protected(path):
+        return bool(check(None, path))
+
+    return protected
+
+
+def _protected_file(path: str) -> bool:
+    check = wrp_file_probe()
+    return bool(check is not None and check(path))
 
 
 def registered_service_configurations():

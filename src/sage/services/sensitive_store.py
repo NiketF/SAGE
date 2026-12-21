@@ -15,6 +15,65 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from ..platform.windows.volume_identity import volume_guid, volume_mount_point
+
+_VOLUME_KEY = "volume-guid:"
+_UNKNOWN_KEY = "unverified-volume:"
+
+
+class VolumeIdentityMismatch(OSError):
+    """The current mount cannot be matched to the retained scan."""
+
+
+def _drive(path):
+    drive, _ = ntpath.splitdrive(ntpath.normpath(path))
+    if len(drive) == 2 and drive[0].isascii() and drive[0].isalpha() and drive[1] == ":":
+        return drive.upper()
+    return None
+
+
+def _rows(conn, key_prefixes=()):
+    # The refusal catalog is small. Do not interpret path characters as SQL
+    # wildcards, and leave the persistent table and its old keys untouched.
+    cursor = conn.execute(
+        "SELECT * FROM sensitive_items"
+        + (" WHERE " + " OR ".join("substr(path_key, 1, ?) = ?" for _ in key_prefixes) if key_prefixes else ""),
+        tuple(value for prefix in key_prefixes for value in (len(prefix), prefix)),
+    )
+    keys = [column[0] for column in cursor.description]
+    for row in cursor:
+        yield dict(zip(keys, row))
+
+
+def _render_row(row, drive, guid):
+    key = row["path_key"]
+    if key.startswith(_VOLUME_KEY):
+        _, tail = ntpath.splitdrive(row["path"])
+        row["path"] = drive + tail
+        row["identity_status"] = "volume_guid"
+    elif key.startswith(_UNKNOWN_KEY):
+        row["identity_status"] = "unverified_volume"
+    else:
+        row["identity_status"] = "unbound_legacy" if guid else "legacy_path"
+    return row
+
+
+def catalog_rows(conn, current_drive=None, *, scan_guid=None):
+    """Read using a caller-owned SQLite connection; never update the catalog.
+
+    Only a GUID match binds a record to a current Windows volume. Legacy rows
+    on the same letter remain visible with provenance, not as volume proof.
+    """
+    drive = _drive(current_drive) if current_drive else None
+    guid = volume_guid(drive + "\\") if drive else None
+    if scan_guid and (not guid or guid.casefold() != scan_guid.casefold()):
+        raise VolumeIdentityMismatch("The scanned volume no longer matches this drive letter. Scan it again.")
+    prefix = _VOLUME_KEY + guid.casefold() if guid else None
+    legacy = drive.casefold() + "\\" if drive else ""
+    prefixes = tuple(filter(None, (prefix, legacy, _UNKNOWN_KEY + legacy))) if drive else ()
+    return [_render_row(row, drive, guid) for row in _rows(conn, prefixes)
+            if not row["path_key"].startswith(_VOLUME_KEY) or prefix and row["path_key"].startswith(prefix)]
+
 
 def default_path() -> str:
     root = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".sage")
@@ -58,6 +117,21 @@ class SensitiveStore:
     def key(path: str) -> str:
         return ntpath.normcase(ntpath.normpath(path))
 
+    def _identity_key(self, path):
+        key = self.key(path)
+        drive = _drive(path)
+        if drive and ntpath.isabs(path):
+            root = drive + "\\"
+            mount = volume_mount_point(path)
+            guid = volume_guid(root) if mount and self.key(mount) == self.key(root) else None
+            if guid:
+                return _VOLUME_KEY + guid.casefold() + ntpath.splitdrive(key)[1].lstrip("\\")
+        # A new failed Windows lookup must not look like a legacy path-based
+        # restriction; another volume may be using this letter next time.
+        if os.name == "nt":
+            return _UNKNOWN_KEY + key
+        return key
+
     def record(self, path: str, *, reason: str, source: str, owner: str | None = None,
                attributes: int | None = None, win_error: int | None = None, metadata: dict | None = None) -> None:
         display = ntpath.normpath(path)
@@ -74,33 +148,36 @@ class SensitiveStore:
                     owner=excluded.owner, attributes=excluded.attributes, win_error=excluded.win_error,
                     metadata_json=excluded.metadata_json, recorded_at=excluded.recorded_at
                 """,
-                (self.key(display), display, name, reason, source, owner, attributes, win_error,
+                (self._identity_key(display), display, name, reason, source, owner, attributes, win_error,
                  json.dumps(metadata or {}, ensure_ascii=False), int(time.time())),
             )
 
     def forget(self, path: str) -> None:
+        key = self._identity_key(path)
+        if key.startswith(_UNKNOWN_KEY):
+            return  # An unresolved mount cannot clear a prior restriction.
         with self._connect() as conn:
-            conn.execute("DELETE FROM sensitive_items WHERE path_key=?", (self.key(path),))
+            conn.execute("DELETE FROM sensitive_items WHERE path_key=?", (key,))
 
     def get(self, path: str) -> dict | None:
+        key = self._identity_key(path)
+        drive = _drive(path)
         with self._connect() as conn:
+            row = conn.execute("SELECT * FROM sensitive_items WHERE path_key=?", (key,)).fetchone()
+            if row is not None:
+                return _render_row(dict(row), drive, key.startswith(_VOLUME_KEY))
             row = conn.execute("SELECT * FROM sensitive_items WHERE path_key=?", (self.key(path),)).fetchone()
-        return dict(row) if row else None
+        if row is not None:
+            return _render_row(dict(row), drive, key.startswith(_VOLUME_KEY))
+        return None
 
     def within(self, scope: str, limit: int = 20) -> list[dict]:
         key = self.key(scope).rstrip("\\")
         prefix = key + "\\"
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM sensitive_items
-                WHERE path_key=? OR path_key LIKE ? ESCAPE '\\'
-                ORDER BY length(path_key) ASC
-                LIMIT ?
-                """,
-                (key, prefix.replace("\\", "\\\\") + "%", limit),
-            ).fetchall()
-        return [dict(row) for row in rows]
+            rows = catalog_rows(conn, _drive(scope))
+        matching = [row for row in rows if self.key(row["path"]) == key or self.key(row["path"]).startswith(prefix)]
+        return sorted(matching, key=lambda row: len(row["path"]))[:limit]
 
     def record_rejections(self, rejected: list[tuple[str, int | None]], *, limit: int = 200) -> None:
         for path, win_error in rejected[:limit]:

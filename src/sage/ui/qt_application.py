@@ -20,7 +20,6 @@ from PySide6.QtWidgets import (
     QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTextBrowser, QTextEdit, QTreeView, QVBoxLayout, QWidget,
 )
 
-from .. import __version__
 from ..config import APP_NAME, APP_SUBTITLE, MIN_WINDOW_SIZE, TREE_BATCH_SIZE, WINDOW_SIZE
 from ..platform.windows.delete_access import windows_system_path
 from ..platform.windows.drives import list_ntfs_volumes
@@ -763,6 +762,11 @@ class Chat(QWidget):
         self.latest.setToolTip("Jump to latest")
         self.latest.clicked.connect(self.jump_latest)
         heading.addWidget(self.latest)
+        self.cleanup_progress = plain_label()
+        self.cleanup_progress.setContentsMargins(14, 0, 14, 6)
+        self.cleanup_progress.setWordWrap(True)
+        self.cleanup_progress.hide()
+        conversation.addWidget(self.cleanup_progress)
         self.transcript = QTextBrowser()
         self.transcript.setObjectName("chatTranscript")
         self.transcript.setFont(QFont("Segoe UI", 11))
@@ -1021,6 +1025,9 @@ class Chat(QWidget):
                      "Select Start AI to load the model." if state == "Unloaded" else
                      "Local AI is unavailable.")
         self._phase = phase
+        if self._reply_start is not None and phase.startswith(('Local AI is adding explanations:', 'AI explanations ready:')):
+            self.cleanup_progress.setText(phase)
+            self.cleanup_progress.show()
         if self._reply_start is None or self._reply_started:
             return
         if not self._check_history or phase != self._check_history[-1]:
@@ -1057,6 +1064,7 @@ class Chat(QWidget):
         self._progress_fade.stop()
 
     def begin_reply(self, facts_provider=None):
+        self.cleanup_progress.hide()
         self.set_reply_context(None, [])
         self._notices = []
         self._inline_app_actions = False
@@ -1097,14 +1105,18 @@ class Chat(QWidget):
         if self._reply_start is not None:
             self._reply_has_text = False
             self._progress_fade.stop()
-            self._insert("", replace=True)
+            if self.cleanup_progress.isHidden():
+                self._insert("", replace=True)
 
     def finish_reply(self, message):
         self._batch.stop()
         self._buffer.clear()
         self.clear_wait_facts()
         if self._reply_start is not None:
-            end = self._insert(message, replace=True, formatted=True)
+            keep_review = message == "Answer stopped." and self._reply_started and not self.cleanup_progress.isHidden()
+            if keep_review:
+                message = "\n\nAI explanations stopped. The cleanup review is still available."
+            end = self._insert(message, replace=not keep_review, formatted=True)
             self._finished_reply_span = (self._reply_start, end)
             self._reply_start = None
             for speaker, text in self._notices:
@@ -1113,6 +1125,7 @@ class Chat(QWidget):
         self.assess.setEnabled(True)
         self.stop_button.setEnabled(False)
         self.stop_button.hide()
+        self.cleanup_progress.hide()
         self._prompt_round += 1
         self.set_scan_prompts(conversation=self._prompt_conversation)
         self.set_status("Ready for your question.")
@@ -1249,8 +1262,10 @@ class Chat(QWidget):
                 callback = lambda target=link["target"]: open_review(target)
                 if not show_details and self._finished_reply_span is not None:
                     self._inline_app_actions = True
-                    self._place_app_action(suggestion, label, callback)
-                    continue
+                    if self._place_app_action(suggestion, label, callback):
+                        self._place_app_action(suggestion, "Show in tree",
+                                               lambda path=suggestion.path: self.window._select_tree_path(path))
+                        continue
             elif direct_cache_allowed(suggestion):
                 label = "Permanently clear cache…"
                 callback = lambda item=suggestion: on_delete(item)
@@ -1264,6 +1279,9 @@ class Chat(QWidget):
             if not show_details and len(suggestions) > 1:
                 label = f"{number}. {label}"
             self._insert_action(label, callback, path=suggestion.path)
+            if suggestion.action == 'review_app' or suggestion.action.startswith("uninstall:"):
+                self._insert_action("Show in tree", lambda path=suggestion.path: self.window._select_tree_path(path),
+                                    path=suggestion.path)
 
     def _place_app_action(self, suggestion, label, callback):
         return self._place_result_action(f"{suggestion.title} · {suggestion.path}",
@@ -1431,7 +1449,7 @@ class QtApplication(QWidget, SageController):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"{APP_NAME} {__version__} · {APP_SUBTITLE}")
+        self.setWindowTitle(f"{APP_NAME} · {APP_SUBTITLE}")
         width, height = map(int, WINDOW_SIZE.split("x"))
         height += 120
         minimum_width, minimum_height = MIN_WINDOW_SIZE

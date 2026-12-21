@@ -2,79 +2,132 @@
   <img src="SAGE_Banner.jpeg" alt="SAGE" width="100%">
 </p>
 
-# SAGE
+# SAGE · Storage Analysis and Guidance Engine
 
-**See what takes up space on your Windows drives and understand what you can do about it.**
+**See what takes up space on Windows, ask questions about your drives, and review what you could clean up without guessing.**
 
-SAGE is a Windows desktop app for exploring NTFS storage. It shows where disk space goes, helps you find files, and explains what a cleanup action could affect. The optional AI assistant runs on your PC through Ollama.
+SAGE is a local Windows desktop app for browsing NTFS drives. Its main feature is **sensitive-folder assessment**: ask what you can remove from a large or unfamiliar folder, get a ranked review grounded in the scan, and see what a change could affect. An optional local AI assistant helps explain the results and answer follow-up questions.
 
-**Status · Source preview.** Run SAGE from this repository on Windows. The desktop app and local assistant have been tested, but a production installer has yet to be validated. Use disposable files if you want to try permanent removal.
+**Status: source preview.** Run SAGE from this repository using the instructions below. A packaged Windows installer has not yet been validated.
 
-[Quick start](#quick-start) · [Local AI](#optional-local-ai) · [Report an issue](https://github.com/NiketF/SAGE/issues)
+[Quick start](#quick-start) · [Sensitive-folder assessment](#sensitive-folder-assessment) · [Local AI assistant](#local-ai-assistant) · [Known limitations](#known-limitations)
 
-## What you can do
+## What SAGE does
 
-- **Explore disk usage.** Browse drives and expand folders to see which files and subfolders use the most space.
-- **Find files.** Search by name, location, file type, or size. Optional similarity search uses filenames, paths, and folder structure to find related items.
-- **Ask about a file or folder.** Ask what it contains, how much space it uses, what might happen if you move or remove it, or what you could review for cleanup. Type part of an item's name and press **Alt** to insert its path. You can also right-click an item and choose **Ask SAGE**.
-- **Review cleanup options.** See why a candidate appeared, what could be affected, and what options Windows or the app supports. SAGE can open a location in Explorer, point you to an uninstall route, or ask for confirmation before permanently clearing eligible cache contents.
+- **Scan and browse NTFS drives.** Expand a folder tree, compare measured sizes, and see which branches use the most space.
+- **Find files.** Search by name, path, type, or size. Optional local similarity search uses file and folder metadata to find related items.
+- **Review sensitive folders on C:.** Ask about locations such as `C:\Users`, `C:\Program Files`, or `C:\ProgramData`. Start with a suggested question after a scan, or ask in your own words.
+- **Ask about a specific item.** Type part of the name and press **Alt** to insert the path, or right-click the item and select **Ask SAGE**. Ask what it contains, why it is large, or what might happen if you move or remove it.
+
+## Sensitive-folder assessment
+
+SAGE uses the measured folder tree and available Windows evidence, including protected-file checks, service and driver records, and installed-app records. An app does not have to be registered to appear for review. A service registration by itself does not establish a Windows or hardware dependency.
+
+If a folder mixes protected and reviewable content, SAGE can skip the parent and show separately assessed branches instead. A graphics software suite folder, such as an NVIDIA suite root in an application location, is not suggested as a whole; eligible subfolders can still appear. Results use one list, ordered by measured disk space, with more items available as you page.
+
+| What you see | What it means |
+| --- | --- |
+| **Review before removal** | This is worth checking, not a declaration that it is safe to delete. Confirm the item's purpose, dependencies, and backup before acting. |
+| **Open Installed apps** | SAGE found a Windows registration with an uninstall entry for this app. The button opens **Settings > Apps > Installed apps**. To remove the app, find it there and choose **Uninstall** rather than deleting its folder by hand. The button itself does not uninstall anything, and the uninstaller may leave settings, user data, or other files behind. **Show in tree** beside it highlights the corresponding folder in SAGE. |
+| **Windows-managed cleanup** | Use the Windows or app-specific cleanup route when one is shown. Do not delete an installation folder by hand. |
+| **Permanently clear cache** | Available only for supported cache contents after the app's checks and a separate confirmation. Permanent clearing bypasses the Recycle Bin. |
+
+The chat itself does not delete, move, or uninstall files. Separate file actions in the tree can modify your drive. Read the action and confirmation carefully, and rescan after changes.
 
 ## Quick start
 
-Use 64-bit Windows 10 or 11, a local NTFS drive, Git, and 64-bit Python 3.11. Open PowerShell and run the following commands.
+Use 64-bit Windows 10 or 11 on x64, a local NTFS drive, Git, and a compatible 64-bit Python installation (3.11 or newer; the dependencies must have Windows wheels for your version). You do not need to activate a virtual environment or select Python 3.11 specifically.
+
+**After cloning, run one command from the SAGE folder:**
 
 ```powershell
-git clone --branch main https://github.com/NiketF/SAGE.git
-Set-Location SAGE
-py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install .
-.\.venv\Scripts\python.exe -B .\run_sage.py
+.\run_sage.cmd
 ```
 
-Approve the Windows administrator prompt so SAGE can read the NTFS Master File Table. Select a drive, start a scan, then expand a folder in the tree. Search becomes available as the local index is prepared. Drive scanning and browsing work without Ollama.
+For a fresh clone:
 
-## Optional local AI
+```powershell
+git clone https://github.com/NiketF/SAGE.git
+Set-Location SAGE
+.\run_sage.cmd
+```
 
-Install and start [Ollama for Windows](https://ollama.com/download/windows). Download SAGE's default chat model.
+On first launch, the launcher uses your installed Python to create a private `.venv` and installs the dependencies from `pyproject.toml`. This needs internet access unless the packages are already available to pip. Later launches reuse the environment. Git tracks the launcher and dependency configuration, not `.venv`. The launcher does not install Python globally or download an Ollama model.
+
+Approve the Windows administrator prompt so SAGE can read the NTFS Master File Table. Select a drive, start the scan, and wait for folder sizes to appear. Scanning, the tree, and supported offline reviews do not require Ollama.
+
+To check dependency setup without opening the app or prompting for elevation, run `.\run_sage.cmd --check`. If your Python version has no compatible wheels, use another supported x64 Python. If changing a checkout's base Python, close SAGE and rename its `.venv` before running the launcher again.
+
+### Use your own Python environment
+
+If you don't want the launcher to create a `.venv`, use a compatible 64-bit Python you've already installed. Activate your preferred environment first, if you use one. From the SAGE folder in PowerShell:
+
+```powershell
+python -m pip install .
+python -B .\run_sage.py
+```
+
+Run the install command on first setup or after dependencies change. It installs into the environment selected by `python`; the launch command does not create a `.venv`.
+
+### If SAGE does not start
+
+- **Python or packages are missing:** Install a supported 64-bit Python and rerun the launcher. Run `.\run_sage.cmd --check` to check packages without opening the app. If setup failed, see `sage-setup.log` in the SAGE folder.
+- **Administrator access was not granted:** Windows requires this permission for SAGE to read the drive's file records and show what is using space. No scan runs if access is not granted. Reopen SAGE and select **Yes**, or ask the person who manages the PC.
+- **Unexpected startup error:** Retry once. If it continues, report the steps and relevant details from `sage-startup.log`, if present. Remove private paths before posting.
+
+## Local AI assistant
+
+Install and start [Ollama for Windows](https://ollama.com/download/windows), then download the default chat model:
 
 ```powershell
 ollama pull qwen3.5:4b
 ```
 
-For similarity search, download the embedding model as well.
+For local similarity search, the embedding model is `all-minilm:22m`:
 
 ```powershell
 ollama pull all-minilm:22m
 ```
 
-Scan a drive, then try one of these questions. Use a real folder on your scan or insert its path with **Alt**.
+Try these after scanning:
 
-- “Which folders take up the most space on this drive?”
-- “What files and folders are directly inside Downloads?”
-- “Find PDFs inside Documents.”
-- “What can I remove from this folder, and what would I lose?”
-- “What does the second item do?”
+- “What can I remove from `C:\Users`?”
+- “What does the second item do? What would I lose if I removed it?”
+- “Find ZIP files in Downloads.”
+- With a file selected: “Can I move this to another drive?” Then ask, “What might break?”
 
-The first answer can take longer while Ollama loads the model. Response times vary with your hardware and the question.
+The assistant uses the active scan, exact paths, selected items, and numbered results to resolve follow-ups. A move question keeps the source and destination separate. For cleanup, SAGE's code decides which results and actions to show. The local model interprets natural-language requests and explains the available evidence. It does not decide which files are protected or grant permission to remove them. The review can appear before AI explanations finish; use **Stop** to cancel an in-progress answer.
 
-## Cleanup reviews
+## Walkthrough: your first cleanup review
 
-SAGE checks the scanned folder tree and available Windows records when it assesses a cleanup option. It excludes identified Windows and hardware dependencies from recommendations and uses supported Windows or application procedures where available.
+1. Select **C:** and click **Scan drive**. Wait for measured folder sizes.
+2. Click a cleanup question under the assistant or type **“What can I remove from C:\Users?”**
+3. Start at the top of the measured-size list. Read **Review before removal** before treating an item as a candidate. If a row has **Show in tree**, use it to inspect the exact folder without changing anything.
+4. Ask **“What does the second item do?”** and **“What would I lose if I removed it?”** to learn about the same result. Check the path and hold off on any removal if protection or ownership is unclear.
 
-**Review before removal** means SAGE found an item worth checking. The scan may be unable to tell whether it is in use, what depends on it, or whether you have a usable backup. Confirm those details before making a change. Permanently cleared items do not go to the Recycle Bin.
+For an ordinary drive question, type part of a known folder name, press **Alt**, and insert the matching path. Try **“Find ZIP files in this folder”** or **“Can I move this folder to E:?”**, then ask **“What might break?”** The assistant provides advice; it does not move the folder.
 
-Folder sizes include their descendants, and hard links can share storage. The displayed allocation can differ from the amount of space you recover. Scan again after moving or removing files to refresh the results.
+[Capture a short walkthrough for the README](docs/DEMO.md).
 
-## Privacy
+## Known limitations
 
-SAGE stores the search index locally at `%LOCALAPPDATA%\SAGE\index.sqlite3`. The drive index uses file and folder metadata such as names, paths, and sizes. When you use the assistant, SAGE sends your question and relevant scan details to Ollama on the same PC at `127.0.0.1:11434`. No cloud API key is required. Downloading dependencies and models requires an internet connection.
+- **AI latency varies.** The first answer can be slow while Ollama loads the model. A cleanup assessment can take much longer than a search or short follow-up, especially on a large scan. The list and any AI explanations may arrive at different times.
+- **AI explanations can be wrong.** Treat them as guidance. Check the path and the underlying evidence before changing files, particularly when an explanation speculates about what might break.
+- **Protection checks are not exhaustive.** Windows records and scan coverage can be incomplete. An item not marked protected is not necessarily safe to remove. SAGE is not a security audit, backup tool, or guarantee of recovery.
+- **Measured size is not promised savings.** Folder totals include descendants; hard-linked files can share storage. The amount reclaimed after a change may differ from the displayed size.
+
+## Privacy and local data
+
+SAGE stores its scan index on your PC at `%LOCALAPPDATA%\SAGE\index.sqlite3`. The index includes metadata such as paths and sizes. The default assistant sends your question and selected scan evidence to the local Ollama endpoint at `127.0.0.1:11434`. No cloud AI API key is required. Installing dependencies or downloading models requires an internet connection.
 
 ## Contributing
 
-Bug reports and pull requests are welcome. Include your Windows version, Python version, Git revision, and steps to reproduce the issue. For assistant issues, include the question you asked and the answer you received. Replace private paths and filenames before posting.
+[Open an issue](https://github.com/NiketF/SAGE/issues) or [submit a pull request](https://github.com/NiketF/SAGE/pulls). For a reproducible report, include your Windows version, SAGE revision, steps, and expected versus actual behavior. For AI issues, add the model, approximate timings, and exact question if you can share it. Remove private paths and filenames before posting.
 
-[Open an issue](https://github.com/NiketF/SAGE/issues) · [View pull requests](https://github.com/NiketF/SAGE/pulls) · [Technical notes](docs/TECHNICAL.md)
+- [Technical notes](docs/TECHNICAL.md)
+- [Testing workflow](docs/TESTING_WORKFLOW.md)
+- [Windows protection and its limits](docs/WINDOWS-PROTECTION.md)
 
 ## License
 
-An open-source license has yet to be selected for this repository.
+The source is visible here, but an open-source license has not yet been added.

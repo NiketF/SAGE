@@ -9,11 +9,24 @@ _HARDWARE_LABEL = re.compile(
     r'(?:graphics|display|vulkan|directx|opengl|opencl|cuda)\s*(?:rt|run[\s-]?time))\b',
     re.I,
 )
-_DRIVER_AREAS = {
-    'nvidia', 'nvidia corporation', 'nvidia app', 'geforce experience',
+_DRIVER_SUITE_NAMES = {'nvidia', 'nvidia corporation', 'nvidia app', 'geforce experience'}
+_DRIVER_AREAS = _DRIVER_SUITE_NAMES | {
     'driver store', 'displaydriver', 'drivercache', 'driver cache',
     'dxcache', 'glcache', 'dxccache', 'd3dscache',
 }
+
+
+def driver_suite_name(name):
+    return name.casefold() in _DRIVER_SUITE_NAMES
+
+
+def driver_suite_container(parts):
+    # A suite root in a software location groups separately managed contents.
+    return bool(parts and driver_suite_name(parts[-1]) and (
+        len(parts) == 1
+        or parts[0] in {'program files', 'program files (x86)', 'programdata'}
+        or (parts[0] == 'users' and parts[2:3] == ['appdata'])
+    ))
 
 
 def driver_related(path, *labels, vendor_hints=True):
@@ -25,6 +38,11 @@ def driver_related(path, *labels, vendor_hints=True):
             or any(_DRIVER_LABEL.search(value) or _HARDWARE_LABEL.search(value) for value in names))
 
 
+def driver_payload(name):
+    """Recognize a possible kernel driver or installation manifest by file type."""
+    return ntpath.splitext(name.casefold())[1] in {'.sys', '.inf'}
+
+
 def contains_driver_files(result, frn, *, vendor_hints=True):
     """Check retained descendants without following links."""
     pending = list(result.children.get(frn, ()))
@@ -32,7 +50,8 @@ def contains_driver_files(result, frn, *, vendor_hints=True):
         record = result.records.get(pending.pop())
         if record is None or record.attributes & 0x400:
             continue
-        if driver_related(record.name, vendor_hints=vendor_hints):
+        if (driver_related(record.name) if vendor_hints else
+                not record.is_directory and driver_payload(record.name)):
             return True
         if record.is_directory:
             pending.extend(result.children.get(record.frn, ()))

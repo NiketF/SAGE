@@ -15,13 +15,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 STARTUP_LOG = PROJECT_ROOT / "sage-startup.log"
 
 
-def _log(message: str) -> None:
+def _log(message: str) -> Path | None:
     try:
         with STARTUP_LOG.open("a", encoding="utf-8") as stream:
             timestamp = datetime.now().isoformat(timespec="seconds")
             stream.write(f"[{timestamp}] {message}\n")
+        return STARTUP_LOG
     except OSError:
-        pass
+        return None
 
 
 def _show_fatal_error(message: str) -> None:
@@ -29,14 +30,17 @@ def _show_fatal_error(message: str) -> None:
     try:
         import ctypes
 
-        ctypes.windll.user32.MessageBoxW(
-            None,
-            message,
-            "SAGE startup error",
-            0x10,
-        )
-    except Exception:
+        if ctypes.windll.user32.MessageBoxW(None, message, "SAGE could not start", 0x10):
+            return
+    except (AttributeError, OSError):
         pass
+    if sys.stderr is not None:
+        print(message, file=sys.stderr)
+
+
+def _startup_error(message: str) -> int:
+    _show_fatal_error(message)
+    return 1
 
 
 def main() -> int:
@@ -50,12 +54,12 @@ def main() -> int:
             if option.startswith('--mft-parser='):
                 choice = option.split('=', 1)[1]
                 if choice not in {'auto', 'python', 'c'}:
-                    raise ValueError('--mft-parser must be auto, python or c.')
+                    return _startup_error('Choose auto, python or c for --mft-parser, or run SAGE without that option.')
                 os.environ['SAGE_MFT_PARSER'] = choice
             if option.startswith('--mft-read-ahead='):
                 choice = option.split('=', 1)[1]
                 if choice not in {'auto', 'on', 'off'}:
-                    raise ValueError('--mft-read-ahead must be auto, on or off.')
+                    return _startup_error('Choose auto, on or off for --mft-read-ahead, or run SAGE without that option.')
                 os.environ['SAGE_MFT_READ_AHEAD'] = choice
         _log(
             f"start pid={os.getpid()} cwd={os.getcwd()!r} "
@@ -63,24 +67,37 @@ def main() -> int:
             f"scan_timings={os.environ.get('SAGE_SCAN_TIMINGS') == '1'}"
         )
         if os.name != "nt":
-            raise RuntimeError("SAGE is a Windows-only NTFS application.")
+            return _startup_error("SAGE runs on Windows and scans NTFS drives. Open it on a Windows PC.")
         if find_spec("PySide6") is None:
-            raise RuntimeError("The Qt runtime is required. Run python -m pip install . from the SAGE source folder.")
+            return _startup_error(
+                "The files SAGE needs to open its window are missing. "
+                "If you cloned the source, run run_sage.cmd from the SAGE folder to set it up. "
+                "If you installed a packaged copy, try reinstalling it."
+            )
         if not is_admin():
             _log("requesting UAC elevation")
             if relaunch_as_admin():
                 _log("elevated child launched; ending unelevated parent")
                 return 0
-            raise RuntimeError("Administrator access is required to read NTFS MFT data.")
+            return _startup_error(
+                "SAGE did not get administrator access.\n\n"
+                "Windows requires this permission for SAGE to read the drive's file records "
+                "and show what is using space. No scan was started.\n\n"
+                "To try again, reopen SAGE and select Yes when Windows asks. "
+                "If you cannot approve the prompt, ask the person who manages this PC."
+            )
 
         _log("elevated process importing UI")
         from .ui.qt_application import run
 
         return run()
     except Exception:
-        details = traceback.format_exc()
-        _show_fatal_error(details)
-        return 1
+        log_path = _log(traceback.format_exc())
+        help_text = (
+            f" If it still fails, the technical details are in {log_path.name} in the SAGE folder."
+            if log_path else " If it still fails, report how you started SAGE."
+        )
+        return _startup_error("SAGE ran into an unexpected problem. Close it and try opening it again." + help_text)
 
 
 if __name__ == "__main__":
