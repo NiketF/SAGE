@@ -8,16 +8,16 @@
 
 SAGE is a local Windows desktop app for browsing NTFS drives. Its main feature is **sensitive-folder assessment**: ask what you can remove from a large or unfamiliar folder, get a ranked review grounded in the scan, and see what a change could affect. An optional local AI assistant helps explain the results and answer follow-up questions.
 
-**Status: source preview.** Run SAGE from this repository using the instructions below. A packaged Windows installer has not yet been validated.
+**Status: source preview.** Download and run the source using the steps below. No Windows installer is published yet. Check [GitHub Releases](https://github.com/NiketF/SAGE/releases) for packaged builds when available.
 
-[Quick start](#quick-start) · [Sensitive-folder assessment](#sensitive-folder-assessment) · [Local AI assistant](#local-ai-assistant) · [Known limitations](#known-limitations)
+[Download and quick start](#quick-start) · [Sensitive-folder assessment](#sensitive-folder-assessment) · [Local AI](#local-ai-assistant) · [Where data is stored](#privacy-and-local-data) · [Known limitations](#known-limitations)
 
 ## What SAGE does
 
 - **Scan and browse NTFS drives.** Expand a folder tree, compare measured sizes, and see which branches use the most space.
 - **Find files.** Search by name, path, type, or size. Optional local similarity search uses file and folder metadata to find related items.
 - **Review sensitive folders on C:.** Ask about locations such as `C:\Users`, `C:\Program Files`, or `C:\ProgramData`. Start with a suggested question after a scan, or ask in your own words.
-- **Ask about a specific item.** Type part of the name and press **Alt** to insert the path, or right-click the item and select **Ask SAGE**. Ask what it contains, why it is large, or what might happen if you move or remove it.
+- **Ask about a specific item.** Type part of the name and press **Alt** to insert the path, or right-click the item and select **Ask about this item**. Ask what it contains, why it is large, or what might happen if you move or remove it.
 
 ## Sensitive-folder assessment
 
@@ -36,15 +36,23 @@ The chat itself does not delete, move, or uninstall files. Separate file actions
 
 ## Quick start
 
-Use 64-bit Windows 10 or 11 on x64, a local NTFS drive, Git, and a compatible 64-bit Python installation (3.11 or newer; the dependencies must have Windows wheels for your version). You do not need to activate a virtual environment or select Python 3.11 specifically.
+### What you need
 
-**After cloning, run one command from the SAGE folder:**
+- **Windows 10 or 11 (x64)** and a local **NTFS** drive to scan.
+- **Administrator approval** to read the drive's file records. Approving the prompt does not delete files or start a cleanup.
+- **[64-bit Python](https://www.python.org/downloads/windows/) 3.11 or newer** with compatible Windows wheels for the dependencies. Setup has been tested with Python 3.11 and 3.13; you do not need to select 3.11 specifically.
+- **Internet access** to install dependencies and download optional AI models. Allow space for the scan index, which can reach several gigabytes on large drives, and for any models you download.
+- **Git is optional.** You do not need to provide personal information, create a SAGE account, or supply a cloud AI API key to run the source preview.
+
+### Download and run
+
+**Without Git:** On the [SAGE GitHub page](https://github.com/NiketF/SAGE), choose **Code > Download ZIP**. Extract it, open the extracted SAGE folder in PowerShell, and run:
 
 ```powershell
 .\run_sage.cmd
 ```
 
-For a fresh clone:
+**With Git:**
 
 ```powershell
 git clone https://github.com/NiketF/SAGE.git
@@ -52,11 +60,11 @@ Set-Location SAGE
 .\run_sage.cmd
 ```
 
-On first launch, the launcher uses your installed Python to create a private `.venv` and installs the dependencies from `pyproject.toml`. This needs internet access unless the packages are already available to pip. Later launches reuse the environment. Git tracks the launcher and dependency configuration, not `.venv`. The launcher does not install Python globally or download an Ollama model.
+The first run creates `.venv` and installs the dependencies declared in [pyproject.toml](pyproject.toml), including PySide6 Essentials, sqlite-vec, and tokenizers. Later launches reuse the environment. The launcher does not install Python globally or download Ollama or its models.
 
-Approve the Windows administrator prompt so SAGE can read the NTFS Master File Table. Select a drive, start the scan, and wait for folder sizes to appear. Scanning, the tree, and supported offline reviews do not require Ollama.
+Select **Yes** when Windows asks for administrator access. Select a drive and click **Scan drive**. Folder sizes can appear before **Finishing file search** completes. Wait for that stage before checking the finished search index. Scanning, browsing, and supported offline reviews do not require Ollama.
 
-To check dependency setup without opening the app or prompting for elevation, run `.\run_sage.cmd --check`. If your Python version has no compatible wheels, use another supported x64 Python. If changing a checkout's base Python, close SAGE and rename its `.venv` before running the launcher again.
+Run `.\run_sage.cmd --check` to check dependency setup without opening SAGE or requesting elevation. If your Python version lacks compatible wheels, try a tested x64 version. Before switching Python in an existing checkout, close SAGE and rename its `.venv`.
 
 ### Use your own Python environment
 
@@ -77,7 +85,7 @@ Run the install command on first setup or after dependencies change. It installs
 
 ## Local AI assistant
 
-Install and start [Ollama for Windows](https://ollama.com/download/windows), then download the default chat model:
+Install and start [Ollama for Windows](https://ollama.com/download/windows), then download [Qwen 3.5 4B](https://ollama.com/library/qwen3.5:4b), the default local chat model:
 
 ```powershell
 ollama pull qwen3.5:4b
@@ -93,7 +101,8 @@ Try these after scanning:
 
 - “What can I remove from `C:\Users`?”
 - “What does the second item do? What would I lose if I removed it?”
-- “Find ZIP files in Downloads.”
+- "Find me Program Files" locates a named folder.
+- "Find EXE files in Program Files" searches inside that folder for a file type.
 - With a file selected: “Can I move this to another drive?” Then ask, “What might break?”
 
 The assistant uses the active scan, exact paths, selected items, and numbered results to resolve follow-ups. A move question keeps the source and destination separate. For cleanup, SAGE's code decides which results and actions to show. The local model interprets natural-language requests and explains the available evidence. It does not decide which files are protected or grant permission to remove them. The review can appear before AI explanations finish; use **Stop** to cancel an in-progress answer.
@@ -111,14 +120,33 @@ For an ordinary drive question, type part of a known folder name, press **Alt**,
 
 ## Known limitations
 
-- **AI latency varies.** The first answer can be slow while Ollama loads the model. A cleanup assessment can take much longer than a search or short follow-up, especially on a large scan. The list and any AI explanations may arrive at different times.
-- **AI explanations can be wrong.** Treat them as guidance. Check the path and the underlying evidence before changing files, particularly when an explanation speculates about what might break.
+- **Response times are not yet consistent across systems.** The first answer can be slow while Ollama loads the model. A cleanup assessment can take much longer than a search or short follow-up, especially on a large scan. The list and any AI explanations may arrive at different times.
+- **The assistant can still misread a request or lose context.** If a follow-up points to the wrong item, give the full path or use **Ask about this item** on the exact item. Misspelled names may return no match.
+- **Cleanup explanations are still improving.** Not every sensitive-folder suggestion has a complete explanation of its purpose and removal impact. Treat AI explanations as guidance. Check the path and the underlying evidence before changing files, particularly when an explanation speculates about what might break.
 - **Protection checks are not exhaustive.** Windows records and scan coverage can be incomplete. An item not marked protected is not necessarily safe to remove. SAGE is not a security audit, backup tool, or guarantee of recovery.
 - **Measured size is not promised savings.** Folder totals include descendants; hard-linked files can share storage. The amount reclaimed after a change may differ from the displayed size.
 
 ## Privacy and local data
 
-SAGE stores its scan index on your PC at `%LOCALAPPDATA%\SAGE\index.sqlite3`. The index includes metadata such as paths and sizes. The default assistant sends your question and selected scan evidence to the local Ollama endpoint at `127.0.0.1:11434`. No cloud AI API key is required. Installing dependencies or downloading models requires an internet connection.
+### Where the databases are stored
+
+| File | Location | Purpose |
+| --- | --- | --- |
+| `index.sqlite3` | See **File index** in the Assistant. Example: `E:\SAGE Index-012345abcdef\index.sqlite3`. If there is no better writable drive, the location is `%LOCALAPPDATA%\SAGE\index.sqlite3`. | A rebuildable search index with paths, sizes, and other scan metadata, not copies of the files. One index serves all scanned drives. Each finished scan adds or refreshes only the drive you scanned. |
+| `sensitive.sqlite3` | `%LOCALAPPDATA%\SAGE\sensitive.sqlite3` | The protection catalog. It stays in the Windows profile even when the search index uses another drive. |
+| `index-location.json` | `%LOCALAPPDATA%\SAGE\index-location.json` | Remembers the search index location. App data in this folder is separate from your SAGE download or VS Code checkout. |
+
+On the first launch with automatic placement, SAGE checks writable fixed NTFS drives that have more space available to your account than the drive holding your Windows app data. It tries the one with the most free space first and creates a private folder. The chosen location stays the same as free space changes. You can scan C: and store its index on another drive. If the chosen location is unavailable, SAGE can still scan and browse, but it does not silently create a replacement index on C:.
+
+### Upgrading an existing checkout or VS Code setup
+
+1. Close SAGE and restart it from the updated checkout. Check **File index** for the exact path.
+2. If it shows a new location, rescan the drives you want indexed there. Wait for **Finishing file search** to complete, then confirm that search finds a known filename and the new `index.sqlite3` exists.
+3. SAGE does not move or delete the old index. To reclaim space after verifying the new one, close SAGE and remove only the **old** `%LOCALAPPDATA%\SAGE\index.sqlite3` and its matching `index.sqlite3-wal` and `index.sqlite3-shm` files, if present. If the active index still points to the Windows profile or reports that it is unavailable, do not remove it. Keep `sensitive.sqlite3`, `index-location.json`, and the rest of the folder.
+
+### What stays on the PC
+
+The default assistant sends the question and selected scan evidence to Ollama on the same PC at `127.0.0.1:11434`, not to a cloud model. The index and logs may contain private filenames or paths. Do not attach the database to an issue, and remove personal details from any log excerpt you share. Dependency installation and model downloads are separate network steps.
 
 ## Contributing
 

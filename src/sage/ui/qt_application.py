@@ -1903,6 +1903,7 @@ class QtApplication(QWidget, SageController):
             self._sync_sort(f"{field}_{direction}")
 
     def _on_tree_ask_sage(self, path):
+        self._fresh_selection = path
         self.assistant_panel.set_selected_item(path)
         self.assistant_panel.question.setFocus()
 
@@ -1964,9 +1965,13 @@ class QtApplication(QWidget, SageController):
 
 
 def run():
+    from ..services import index_location
+
+    index_location.current = index_location.choose_index_location(index_location.profile_folder())
     app = QApplication([])
     app.setStyle("Fusion")
     window = QtApplication()
+    window.assistant_panel.write("SAGE", index_location.startup_message(index_location.current))
     window.show()
     try:
         return app.exec()

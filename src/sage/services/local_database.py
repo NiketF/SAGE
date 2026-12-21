@@ -14,6 +14,7 @@ from pathlib import Path
 
 from ..models import ScanResult
 from .retrieval import assess_path, ScanEvidence
+from . import index_location
 
 _APPROVED_TEXT_EXTENSIONS = {
     ".txt", ".md", ".py", ".js", ".ts", ".json", ".yaml", ".yml", ".toml", ".xml", ".html", ".csv", ".log"
@@ -87,6 +88,7 @@ class DriveIndex:
         max_content_bytes: int = 128 * 1024,
         max_chunks_per_file: int = 8,
     ) -> None:
+        self._location = index_location.current if db_path is None else None
         self.db_path = db_path or self.default_path()
         self.max_content_bytes = max_content_bytes
         self.max_chunks_per_file = max_chunks_per_file
@@ -96,16 +98,18 @@ class DriveIndex:
 
     @staticmethod
     def default_path() -> str:
-        root = os.environ.get("LOCALAPPDATA")
-        if not root:
-            root = str(Path.home() / ".sage")
-        path = Path(root) / "SAGE" / "index.sqlite3"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return str(path)
+        if index_location.current is not None:
+            return index_location.current.db_path
+        folder = index_location.profile_folder()
+        folder.mkdir(parents=True, exist_ok=True)
+        return str(folder / "index.sqlite3")
+
+    def checked_path(self) -> str:
+        return self._location.checked_path() if self._location is not None else self.db_path
 
     @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(self.db_path, timeout=0.5)
+        conn = sqlite3.connect(self.checked_path(), timeout=0.5)
         conn.row_factory = sqlite3.Row
         conn.create_function('casefold',1,lambda value:str(value or '').casefold(),deterministic=True)
         conn.execute("PRAGMA journal_mode=WAL")
@@ -147,7 +151,7 @@ class DriveIndex:
         """Persist and read back a measurement without blocking the file-index writer."""
         # The index writes a scan in one transaction. A small SQLite sidecar keeps
         # queried analytics independent of that writer; the existing index is unchanged.
-        path_db=Path(self.db_path)
+        path_db=Path(self.checked_path())
         conn=sqlite3.connect(str(path_db.with_name(path_db.stem+'-facts'+path_db.suffix)),timeout=.5)
         try:
             with conn:

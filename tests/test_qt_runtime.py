@@ -185,6 +185,32 @@ class QtRuntimeTests(unittest.TestCase):
         action.args[1]()
         confirm.assert_called_once_with(cache)
 
+    def test_ask_about_same_item_rebinds_next_typed_request(self):
+        from sage.ui.application import SageController
+        from sage.ui.qt_application import QtApplication
+
+        app = QApplication.instance() or QApplication([])
+        with patch.object(SageController, '_warm_ai'), patch.object(QtApplication, '_load_volumes'), \
+             patch.object(QtApplication, '_bring_to_front'):
+            window = QtApplication()
+            chat = window.assistant_panel
+            path = r'E:\One\Work'
+            try:
+                with patch.object(window._conversation, 'ask', return_value='Fixture reply') as ask, \
+                     patch('sage.ui.application.threading.Thread') as worker, \
+                     patch('sage.ui.application.lower_current_thread_priority'):
+                    for repick in (True, False, True):
+                        if repick:
+                            window._on_tree_ask_sage(path)
+                        chat.question.setPlainText('What is inside this folder?')
+                        chat.submit()
+                        worker.call_args.kwargs['target']()
+                        self.assertEqual(ask.call_args.args, ('What is inside this folder?', (path,)))
+                        self.assertEqual(ask.call_args.kwargs.get('fresh_selection', False), repick)
+                        window._drain_events()
+            finally:
+                window.close()
+
     def test_scan_prompts_rank_folders_and_submit_the_exact_scope(self):
         from sage.services.conversation import DriveAssistant
         from sage.ui.application import SageController

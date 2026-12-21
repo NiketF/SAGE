@@ -1081,7 +1081,19 @@ class ToolRegistry:
         path=item['path'];rows=[]
         lines=[f"**Contents of `{path}` — retained scan**"]
         if item['kind']=='file':
-            lines.append(f"File size: {item.get('allocated_display','unavailable')}. Parent: `{ntpath.dirname(path)}`.")
+            lines.append(f"File size: {item.get('logical_display','unavailable')}. Parent: `{ntpath.dirname(path)}`.")
+            if item.get('is_reparse_point'):
+                # A retained attribute can disagree with the live file. This is
+                # display only; do not weaken protection or follow a link.
+                try:
+                    live_attributes = os.lstat(path).st_file_attributes
+                except (OSError, AttributeError):
+                    lines.append('The scan flagged a possible reparse point. Live attributes could not be checked.')
+                else:
+                    if live_attributes & 0x400:
+                        lines.append('Windows marks this entry as a reparse point. The scan did not follow its target.')
+                    else:
+                        lines.append('The scan flagged a possible reparse point, but current Windows attributes do not show one.')
         else:
             direct=item.get('direct_contents',{})
             files, folders = direct.get('direct_files', 0), direct.get('direct_folders', 0)

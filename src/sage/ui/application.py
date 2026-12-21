@@ -476,6 +476,7 @@ class SageController:
         self._conversation.tools.scan_changes = self.tree_panel.changes
         if timings is not None:
             timings['tree_insert_seconds'] = time.monotonic() - tree_started
+        self._fresh_selection = None
         self.assistant_panel.set_selected_item(None)
         if hasattr(self.assistant_panel, "set_scan_prompts"):
             self.assistant_panel.set_scan_prompts(conversation=None)
@@ -716,6 +717,9 @@ class SageController:
         workflow=self.assistant_panel.request_workflow
         active_item = self.assistant_panel.get_selected_item() if use_selection else None
         selected_paths = (active_item,) if active_item else ()
+        fresh_selection = bool(active_item and active_item == getattr(self, '_fresh_selection', None))
+        if use_selection:
+            self._fresh_selection = None
         result = self._result
         self.assistant_panel.begin_reply(facts_provider=lambda: self._current_wait_facts(result, question))
         started = time.monotonic()
@@ -734,6 +738,7 @@ class SageController:
             try:
                 answer = conversation.ask(
                     question, selected_paths, quoted=quoted, workflow=workflow,
+                    **({'fresh_selection': True} if fresh_selection else {}),
                     on_token=emit_token,
                     on_status=lambda status: self._events.put(("assistant_status", generation, request_id, status)),
                     on_reset=lambda: self._events.put(("assistant_reset", generation, request_id)),
@@ -771,6 +776,7 @@ class SageController:
 
     def _on_tree_ask_sage(self, path: str) -> None:
         self.assistant_panel._hover_button.hide()
+        self._fresh_selection = path
         self.assistant_panel.set_selected_item(path)
         self.assistant_panel.question.focus_set()
 

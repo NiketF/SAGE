@@ -121,6 +121,8 @@ class PrototypeProductTests(unittest.TestCase):
             elapsed[0] += 31
             if len(calls) == 1:
                 return {'content': '{"goal":"general"}'}
+            if len(calls) == 2:
+                return {'content': '{"goal":"drive_topic"}'}
             first = '{"answer":"A shortcut points to an item.'
             last = ' Windows opens the target when you use it."}'
             on_token(first)
@@ -132,7 +134,7 @@ class PrototypeProductTests(unittest.TestCase):
              patch.object(assistant.client, 'chat', side_effect=chat):
             reply = assistant.ask('How do Windows shortcuts work?')
         self.assertEqual(reply, 'A shortcut points to an item. Windows opens the target when you use it.')
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
 
     def test_unbounded_reply_can_stream_after_a_pause(self):
         for first_token_before_pause in (False, True):

@@ -29,6 +29,7 @@ from .profile import version_info
 from .eligibility import operation_for, review_files
 from .protection_review import collect_wrp
 from .sensitive_store import VolumeIdentityMismatch, catalog_rows
+from .index_location import managed_folder
 
 PAGE_SIZE = 24
 _ALL_PROTECTED = 'All files and subfolders found in this folder’s hierarchy are protected by SAGE’s cleanup policy.'
@@ -431,6 +432,11 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
 
     def retained(path, *, skip_links=False):
         return retained_frn(path, skip_links=skip_links) is not None
+    index_root = managed_folder(evidence.result.volume.volume_guid)
+    index_record = {"path": index_root, "source": "SAGE app data",
+                    "reason": "SAGE uses this folder for its local scan database. Keep it while the app is running."}
+    if index_root:
+        catalog = [*catalog, index_record]
     relevant_catalog = [row for row in catalog if evidence.within(row['path'], item['path']) or evidence.within(item['path'], row['path'])]
     catalog = [row for row in relevant_catalog if retained(row['path'])
                and row.get('identity_status') not in {'unbound_legacy', 'unverified_volume'}]
@@ -554,6 +560,8 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
         path_key = ntpath.normcase(ntpath.normpath(path))
         file = entry['kind'] == 'file'
         own = restrictions.get(path_key, ())
+        if index_root and not own and within(path, index_root):
+            own = [index_record]
         nested = [] if file or review_only else [row for row in catalog if within(row['path'], path)
                                   and ntpath.normcase(row['path']) != path_key]
         owners = [app for key in ancestors_of(path_key) for app in installs.get(key, ())]
@@ -988,7 +996,7 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
         # Resolve authoritative evidence to retained identities once. A newer
         # path that is absent from the snapshot cannot protect an unrelated item.
         exact_restrictions = set()
-        protected_paths = []
+        protected_paths = [index_root] if index_root else []
         for row in catalog:
             path = row['path']
             if not within(path, item['path']):
@@ -1301,6 +1309,35 @@ def protection_coverage_text(report):
     if state == 'unavailable':
         return 'Windows Resource Protection could not be checked. Do not treat this list as deletion clearance.'
     return ''
+
+
+def protection_check_text(report):
+    if 'error' in report:
+        return report['error']
+    item = report['target']
+    lines = [f"**Protection check: `{item['path']}`**"]
+    if not item['status'].startswith('Not listed as sensitive'):
+        lines.append(item['status'] + '.')
+    elif item['sensitive_descendants']:
+        lines.append('The folder contains protected items. Do not remove it as a whole.')
+    elif item['service_dependencies'] and not item['software_review']:
+        lines.append('Registered services or drivers depend on this location.')
+    else:
+        lines.append('The checks found no system protection for this item. That does not establish that it is safe to delete.')
+    lines.extend(dict.fromkeys(row['reason'] for row in report['protection_evidence'] if row['reason']))
+    if impact := item.get('impact'):
+        lines.append(f'If removed: {impact}')
+    if coverage := protection_coverage_text(report):
+        lines.append(coverage.replace('this list', 'this result'))
+    elif report.get('wrp_coverage', {}).get('state') != 'complete':
+        lines.append('Windows Resource Protection was not checked.')
+    if not report['catalog_available']:
+        lines.append('The sensitivity catalog was unavailable.')
+    if not report['services_complete']:
+        lines.append('Some service or driver registrations could not be read.')
+    if report['skipped_scan_records']:
+        lines.append('The scan skipped some records; protection checks may be incomplete.')
+    return '\n\n'.join(lines)
 
 
 def review_text(report):
