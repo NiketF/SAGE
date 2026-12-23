@@ -85,7 +85,7 @@ def rust_notices(notices):
     tokenizers = notices / "tokenizers"
     lock = tomllib.loads((tokenizers / "Cargo.lock").read_text(encoding="utf-8"))
     cache = ROOT / "build/license-sources/rust"
-    cache.mkdir(exist_ok=True)
+    cache.mkdir(parents=True, exist_ok=True)
     def collect(package):
         name, version = package["name"], package["version"]
         if not package.get("source"):
