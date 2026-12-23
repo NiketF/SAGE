@@ -78,6 +78,34 @@ class SuggestionTests(unittest.TestCase):
         self.assertEqual(self.paths("compare Data")[0], r"E:\DataBig")
         self.assertEqual(self.paths("find sers")[0], r"E:\Users")
 
+    def test_all_matching_paths_remain_reachable_beyond_old_prefix_cap(self):
+        files = {f"Users/Ada/AppData/Local/Temp/Temp_{n:04}.bin": n + 1 for n in range(4105)}
+        files["Windows/Temp/file.tmp"] = 1
+        files["Users/Ada/AppData/Local/Tool/attempt-notes.txt"] = 2
+        result = scan(files, drive="C:")
+        question = "Can I remove tem"
+        fragment, small = suggest(result, question)
+        full_fragment, all_matches = suggest(result, question, limit=5000)
+        paths = [row.path for row in all_matches]
+        self.assertEqual(fragment, full_fragment)
+        self.assertEqual(len(small), 8)
+        self.assertEqual([row.path for row in small], paths[:8])
+        self.assertEqual(len(paths), 4108)
+        self.assertIn(r"C:\Users\Ada\AppData\Local\Temp", paths)
+        self.assertIn(r"C:\Users\Ada\AppData\Local\Temp\Temp_4104.bin", paths)
+        self.assertIn(r"C:\Users\Ada\AppData\Local\Tool\attempt-notes.txt", paths)
+        self.assertEqual(len(paths), len(set(paths)))
+        removed = set(paths[:8])
+        _, remaining = suggest(result, question, removed=removed.__contains__)
+        self.assertEqual([row.path for row in remaining], paths[8:16])
+
+    def test_all_path_component_matches_reachable_and_deep_one_letter_prefixes(self):
+        result = scan({f"Users/Ada/AppData/Local/Temp/Target{n:02}.txt": n for n in range(25)}, drive="C:")
+        _, matches = suggest(result, r"find C:\Users\Ada\AppData\Local\Temp\Target", limit=100)
+        self.assertEqual(len(matches), 25)
+        _, deep = suggest(result, "find T", limit=100)
+        self.assertIn(r"C:\Users\Ada\AppData\Local\Temp\Target24.txt", [row.path for row in deep])
+
     def test_only_a_lone_verified_path_is_the_removal_area(self):
         self.assertEqual(removal_area_path(r"What can I delete in E:\Users?", [r"E:\Users"]), r"E:\Users")
         self.assertIsNone(removal_area_path(r"Can I delete Notes in E:\Users?", [r"E:\Users"]))

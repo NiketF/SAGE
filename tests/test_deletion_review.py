@@ -567,6 +567,67 @@ class DeletionReviewTests(unittest.TestCase):
         self.assertIn('Contents and deletion impact review', assistant.ask('show deletion details'))
         self.assertEqual(assistant.last_timings['model_calls'], 0)
 
+    def test_protected_items_receive_ai_explanations_without_changing_verdicts(self):
+        cases = (
+            (r'C:\Users\Ada\AppData\Local\Temp',
+             {'Users/Ada/AppData/Local/Temp/work.tmp': 1024,
+              'Users/Ada/AppData/Local/Temp/.env': 32},
+             'descendant', 'Temporary working files may be needed by an unfinished task.'),
+            (r'C:\Windows\System32\kernel32.dll',
+             {'Windows/System32/kernel32.dll': 1024},
+             None, 'Windows programs depend on core system libraries.'),
+        )
+        for path, names, hint, prose in cases:
+            with self.subTest(path=path):
+                prompts = []
+                def respond(payload):
+                    if payload['format']['required'] == ['goal']:
+                        data = {'goal': 'remove_item', 'subject': path}
+                    else:
+                        prompts.append(json.loads(payload['messages'][-1]['content']))
+                        data = {'purpose': prose,
+                                'impact': 'The supplied scan does not establish the current use of each file.'}
+                    return {'message': {'content': json.dumps(data)}}
+                assistant = DriveAssistant(scan(names, drive='C:'), OllamaClient(transport=respond))
+                with patch.dict('os.environ', {'SystemRoot': r'C:\Windows'}), \
+                     patch.object(assistant, '_sensitive_store', return_value=self.store), \
+                     patch.object(assistant.evidence, '_installed_applications', return_value=[]), \
+                     patch('sage.services.deletion_review.registered_service_images', return_value=([], True)), \
+                     patch('sage.services.deletion_review.wrp_file_probe', return_value=lambda path: False):
+                    reply = assistant.ask(f'Can I remove "{path}"?')
+                    self.assertEqual(len(prompts), 1)
+                    evidence = prompts[0]['scan_evidence']['target']
+                    self.assertEqual(evidence['path'], path)
+                    self.assertEqual(evidence['verdict'], 'Keep')
+                    self.assertEqual(evidence.get('credential_name_evidence'), hint)
+                    self.assertIn('You should not delete this item', reply)
+                    self.assertIn(prose, reply)
+                    self.assertFalse(assistant.last_suggestions)
+                    self.assertIsNone(assistant.confirm_removable(path))
+
+    def test_unavailable_or_unsafe_ai_falls_back_to_name_evidence_not_account_loss(self):
+        path = r'C:\Users\Ada\AppData\Local\Temp'
+        result = scan({'Users/Ada/AppData/Local/Temp/work.tmp': 1024,
+                       'Users/Ada/AppData/Local/Temp/.env': 32}, drive='C:')
+        def respond(payload):
+            if payload['format']['required'] == ['goal']:
+                data = {'goal': 'remove_item', 'subject': path}
+            else:
+                data = {'purpose': 'Working files.', 'impact': 'You can safely delete this folder.'}
+            return {'message': {'content': json.dumps(data)}}
+        assistant = DriveAssistant(result, OllamaClient(transport=respond))
+        with patch.dict('os.environ', {'SystemRoot': r'C:\Windows'}), \
+             patch.object(assistant, '_sensitive_store', return_value=self.store), \
+             patch.object(assistant.evidence, '_installed_applications', return_value=[]), \
+             patch('sage.services.deletion_review.registered_service_images', return_value=([], True)), \
+             patch('sage.services.deletion_review.wrp_file_probe', return_value=lambda path: False):
+            reply = assistant.ask(f'Can I remove "{path}"?')
+            self.assertIn('You should not delete this item', reply)
+            self.assertIn('match credential or configuration patterns', reply)
+            self.assertIn('did not verify active credentials', reply)
+            self.assertNotIn('safely delete', reply)
+            self.assertFalse(assistant.last_suggestions)
+
     def test_drive_cleanup_only_lists_reviewable_files(self):
         def respond(payload):
             self.assertEqual(payload['format']['required'], ['goal'])
@@ -1099,9 +1160,11 @@ class DeletionReviewTests(unittest.TestCase):
         cache = scope + r'\Google\Chrome\User Data\Default\Cache'
         tiny_cache = scope + r'\go-build'
         unsafe_cache = scope + r'\Google\Chrome\User Data\Other\Cache'
+        possible_cache = scope + r'\ExampleEditor\Shared\Cache'
         assistant = DriveAssistant(scan({
             'Users/Ada/AppData/Local/Google/Chrome/User Data/Default/Cache/data_0': 50 * 1024**2,
             'Users/Ada/AppData/Local/go-build/compiled': 512,
+            'Users/Ada/AppData/Local/ExampleEditor/Shared/Cache/data.bin': 75000,
             'Users/Ada/AppData/Local/Google/Chrome/User Data/Other/Cache/login data': 75 * 1024**2,
         }, drive='C:'))
         from dataclasses import replace
@@ -1128,6 +1191,8 @@ class DeletionReviewTests(unittest.TestCase):
             self.assertEqual([row.path for row in scan_actions if row.action == 'delete'], [cache, tiny_cache])
             self.assertIsNotNone(assistant.confirm_removable(tiny_cache))
             self.assertNotIn(unsafe_cache, [row.path for row in scan_actions])
+            self.assertEqual([row.action for row in scan_actions if row.path == possible_cache], ['review_cache'])
+            self.assertIsNone(assistant.confirm_removable(possible_cache))
             self.store.record(cache + r'\data_0', reason='Required data', source='fixture')
             self.assertIsNone(assistant.confirm_removable(cache))
 

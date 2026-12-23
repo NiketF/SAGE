@@ -679,13 +679,13 @@ class SageController:
         return tuple(sorted(snapshot[1], key=lambda fact: -len(
             (terms - ignored).intersection(re.findall(r'\b\w{3,}\b', fact.casefold())))))
 
-    def _path_suggestions(self, text, cursor):
+    def _path_suggestions(self, text, cursor, *, limit=8):
         result = self._result
         if result is None:
             return None, []
         changes = getattr(self.tree_panel, "changes", None)
         removed = changes.is_removed if changes is not None else None
-        return suggest(result, text, cursor, removed=removed)
+        return suggest(result, text, cursor, limit=limit, removed=removed)
 
     def _cancel_answer(self):
         if not self._assistant_busy:return

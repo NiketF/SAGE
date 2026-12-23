@@ -18,7 +18,6 @@ from ..config import FILE_ATTRIBUTE_REPARSE_POINT
 
 _LIMIT = 8
 _SHALLOW_DEPTH = 3
-_PREFIX_CAP = 4000
 _SMALL_SCAN = 8000
 _PUNCTUATION = " ?.!\"'`"
 
@@ -64,6 +63,8 @@ class _Index:
         rows.sort()
         self.rows = rows
         self.shallow = shallow
+        self.match_fragment = None
+        self.match_rows = []
 
 
 _lock = threading.Lock()
@@ -102,7 +103,7 @@ def suggest(result, text: str, cursor: int | None = None, *, limit: int = _LIMIT
     if path is not None:
         index = _index(result, allow_build=len(result.records) <= _SMALL_SCAN)
         for candidate, start, end in _path_attempts(path):
-            rows = _complete_path(result, index, candidate, limit)
+            rows = _complete_path(result, index, candidate, None)
             if rows:
                 materialized = _materialize(result, rows, limit, removed)
                 # An accepted absolute path can precede another mention in
@@ -113,11 +114,10 @@ def suggest(result, text: str, cursor: int | None = None, *, limit: int = _LIMIT
                     offset = end + tail.start(1)
                     suffix = head[offset:].rstrip(_PUNCTUATION)
                     if index is not None:
-                        for new_name in _token_fragments(suffix):
-                            matches = _name_rows(index, new_name.text.casefold(), limit)
-                            if matches:
-                                fragment = Fragment(new_name.text, offset + new_name.start, offset + new_name.end)
-                                return fragment, _materialize(result, matches, limit, removed)
+                        new_name, matches = _matching_fragment(index, _token_fragments(suffix))
+                        if new_name is not None:
+                            fragment = Fragment(new_name.text, offset + new_name.start, offset + new_name.end)
+                            return fragment, _materialize(result, matches, limit, removed)
                     return None, []
                 return Fragment(text[start:end], start, end), materialized
         return None, []
@@ -130,11 +130,8 @@ def suggest(result, text: str, cursor: int | None = None, *, limit: int = _LIMIT
     index = _index(result, allow_build=len(result.records) <= _SMALL_SCAN)
     if index is None:
         return None, []
-    for fragment in pieces:
-        rows = _name_rows(index, fragment.text.casefold(), limit)
-        if rows:
-            return fragment, _materialize(result, rows, limit, removed)
-    return None, []
+    fragment, rows = _matching_fragment(index, pieces)
+    return fragment, _materialize(result, rows, limit, removed)
 
 
 def apply_suggestion(text: str, fragment: Fragment, path: str) -> tuple[str, int]:
@@ -216,29 +213,47 @@ def _token_fragments(head: str) -> list[Fragment]:
     return fragments
 
 
-def _name_rows(index: _Index, fragment: str, limit: int):
+def _matching_fragment(index: _Index, fragments):
+    # Prefer a complete/prefix name over a coincidental substring of the
+    # surrounding question. Resolve all matches only for the chosen fragment.
+    for fragment in fragments:
+        key = fragment.text.casefold()
+        start = bisect.bisect_left(index.rows, (key,))
+        if start < len(index.rows) and index.rows[start][0].startswith(key):
+            return fragment, _name_rows(index, key)
+    for fragment in fragments:
+        if len(fragment.text) >= 3:
+            rows = _name_rows(index, fragment.text.casefold())
+            if rows:
+                return fragment, rows
+    return None, []
+
+
+def _name_rows(index: _Index, fragment: str):
     if not fragment:
         return []
-    found = [row for row in index.shallow if row[0].startswith(fragment)]
-    if len(fragment) >= 2 and len(found) < limit * 4:
-        found.extend(_prefix_range(index.rows, fragment))
-    if len(fragment) >= 3 and len(found) < limit:
-        found.extend(row for row in index.shallow if fragment in row[0] and not row[0].startswith(fragment))
-    return _best(found, fragment, limit)
+    if index.match_fragment != fragment:
+        found = ([row for row in index.rows if fragment in row[0]]
+                 if len(fragment) >= 3 else _prefix_range(index.rows, fragment))
+        # One ranked list is retained so expanding the dropdown does not
+        # repeat the scan of the index or silently cap available matches.
+        index.match_rows = _best(found, fragment, None)
+        index.match_fragment = fragment
+    return index.match_rows
 
 
 def _prefix_range(rows, fragment: str):
     start = bisect.bisect_left(rows, (fragment,))
-    stop = min(len(rows), start + _PREFIX_CAP)
     matched = []
-    for row in rows[start:stop]:
+    for i in range(start, len(rows)):
+        row = rows[i]
         if not row[0].startswith(fragment):
             break
         matched.append(row)
     return matched
 
 
-def _best(rows, fragment: str, limit: int):
+def _best(rows, fragment: str, limit: int | None):
     unique = {}
     for row in rows:
         current = unique.get(row[4])
@@ -251,7 +266,7 @@ def _best(rows, fragment: str, limit: int):
     return sorted(unique.values(), key=rank)[:limit]
 
 
-def _complete_path(result, index, text: str, limit: int):
+def _complete_path(result, index, text: str, limit: int | None):
     drive, tail = ntpath.splitdrive(text)
     volume = result.volume.drive
     if drive and drive.casefold() != volume.casefold():
@@ -313,7 +328,7 @@ def _child_named(result, parent, name: str):
     return found
 
 
-def _children_prefix(result, parent, prefix: str, limit: int):
+def _children_prefix(result, parent, prefix: str, limit: int | None):
     rows = []
     for frn in result.children.get(parent, ()):
         record = result.records.get(frn)

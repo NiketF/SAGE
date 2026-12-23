@@ -196,6 +196,7 @@ class QtRuntimeTests(unittest.TestCase):
         panel.show_scan_caches(rows, chosen)
         first = panel.transcript.toPlainText()
         self.assertIn('Showing 1-8 of 10', first)
+        self.assertIn('Browser locations: 0 | Other cache and temporary locations: 10', first)
         self.assertLess(first.index('Test cache 10'), first.index('Test cache 03'))
         self.assertNotIn('Test cache 02', first)
         more, = panel._chat_actions
@@ -595,6 +596,46 @@ class QtRuntimeTests(unittest.TestCase):
         QTest.keyClick(composer, Qt.Key.Key_Tab)
         self.assertIn(r'C:\Docs', composer.toPlainText())
         parent.close()
+
+    def test_alt_dropdown_show_more_reaches_every_verified_match(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QWidget
+        from sage.services.suggestions import suggest
+        from sage.ui.qt_application import Composer
+        from test_removal_inventory import scan
+
+        app = QApplication.instance() or QApplication([])
+        result = scan({f"Users/Ada/AppData/Local/App{n:02}/Temp/data": n + 1
+                       for n in range(45)}, drive="C:")
+        parent = QWidget()
+        parent.resize(550, 300)
+        composer = Composer(parent, Mock(), lambda text, cursor, **kw: suggest(result, text, cursor, **kw))
+        composer.setGeometry(0, 240, 500, 48)
+        parent.show()
+        composer.setFocus()
+        try:
+            QTest.keyClicks(composer, "tem")
+            QTest.keyClick(composer, Qt.Key.Key_Alt)
+            self.assertEqual(composer._popup.count(), 9)
+            self.assertIn("Show more matches", composer._popup.item(8).text())
+            QTest.keyClick(composer, Qt.Key.Key_Up)
+            QTest.keyClick(composer, Qt.Key.Key_Tab)
+            self.assertEqual(composer.toPlainText(), "tem")
+            self.assertEqual(composer._popup.count(), 41)
+            composer._popup.setCurrentRow(40)
+            QTest.keyClick(composer, Qt.Key.Key_Tab)
+            self.assertEqual(composer._popup.count(), 45)
+            paths = [composer._popup.item(i).data(Qt.ItemDataRole.UserRole)
+                     for i in range(composer._popup.count())]
+            self.assertEqual(len(set(paths)), 45)
+            self.assertIn(r"C:\Users\Ada\AppData\Local\App00\Temp", paths)
+            composer._popup.setCurrentRow(paths.index(r"C:\Users\Ada\AppData\Local\App00\Temp"))
+            QTest.keyClick(composer, Qt.Key.Key_Tab)
+            self.assertEqual(composer.toPlainText(), r"C:\Users\Ada\AppData\Local\App00\Temp")
+            self.assertTrue(composer._popup.isHidden())
+        finally:
+            parent.close()
 
     def test_progress_stacks_inline_and_disappears_on_first_answer_text(self):
         from PySide6.QtWidgets import QLabel

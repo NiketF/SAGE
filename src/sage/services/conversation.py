@@ -718,8 +718,14 @@ class DriveAssistant:
                 if system_cleanup and on_status and not self._reply_cancelled.is_set():
                     on_status(f'AI explanations ready: {len(explained)} of {len(by_path)}. '
                               'The cleanup review remains available.')
-            elif explanation := self._explain_deletion(question, report, deadline):
-                add_impact(page[0]['path'], ' '.join(explanation.split()))
+            else:
+                if on_status:
+                    on_status('Local AI is explaining the reviewed item.')
+                explanation = self._explain_deletion(question, report, deadline)
+                if explanation:
+                    add_impact(page[0]['path'], ' '.join(explanation.split()))
+                elif on_status and not self._reply_cancelled.is_set():
+                    on_status('Local AI could not add an explanation. The scan findings remain available.')
         return render(), started_stream
 
     def _explain_assessment(self, deadline, on_status):
@@ -790,8 +796,7 @@ class DriveAssistant:
         if contents:
             if not report['items']:
                 return ''
-        elif (target['kind'] == 'drive' or target.get('personal_data') or target['verdict'] == 'Keep'
-              or target['contents_only']):
+        elif (target['kind'] == 'drive' or target.get('personal_data') or target['contents_only']):
             return ''
         hierarchy = report.get('hierarchy', {})
         remaining = deadline - time.monotonic()
@@ -799,6 +804,10 @@ class DriveAssistant:
             return ''
         fields = ('path', 'kind', 'size', 'role', 'purpose', 'impact', 'verdict', 'removal_route',
                   'installed_owner', 'application_details', 'program_evidence', 'software_services', 'contents_examples')
+        protected_target = target['verdict'] == 'Keep'
+        if protected_target:
+            fields += ('status', 'driver_related', 'credential_name_evidence', 'sensitive_descendants',
+                       'service_dependencies', 'managed', 'container', 'contents_count')
         evidence = {
             'target': {key: target[key] for key in fields if target.get(key)},
             'hierarchy': hierarchy, 'parent_restrictions': report['ancestors'][:6],
@@ -820,6 +829,10 @@ class DriveAssistant:
              'the likely role or consequence of an observed name, type or location. Label that as an inference. Name the affected '
              'app or workflow only when evidence supports it. Use only supplied paths and measured sizes. '
              'Preserve the supplied verdict and removal route. Never infer verified use, a backup, a safe deletion or space that will be freed. '
+             + ('The verdict is Keep. Explain the recorded reason and possible consequences, not a new recommendation. '
+                'Credential-name evidence means only that a target or descendant name matches a pattern; do not claim the file '
+                'contains an active credential or that account access will be lost. Distinguish observed names and verified restrictions '
+                'from inferred function and unknown actual contents. ' if protected_target else '')
              + ('The question concerns contents. Describe different consequences for up to two useful observed examples. '
                 'Never suggest deleting the containing folder or drive itself. ' if contents else
                 'The question concerns the target itself. Mention impact on its children only where relevant. ')

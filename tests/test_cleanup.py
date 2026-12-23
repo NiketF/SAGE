@@ -66,6 +66,57 @@ class CleanupSuggestionTests(unittest.TestCase):
         self.assertEqual(rows[0].action, 'windows_cache')
         self.assertEqual([direct_cache_allowed(item) for item in rows], [False, False, True, False, True])
 
+    def test_scan_display_broadens_caches_without_expanding_cleanup_actions(self):
+        from unittest.mock import patch
+        from sage.services.cleanup import direct_cache_allowed
+        from test_removal_inventory import scan
+
+        result = scan({
+            'Users/Ada/AppData/Local/Temp/scratch.tmp': 12000,
+            'Windows/Temp/update.tmp': 10000,
+            'Users/Ada/AppData/Local/ExampleEditor/Shared/Cache/data.bin': 9000,
+            'Users/Ada/AppData/Roaming/ExampleApp/Workspace/WebCache/data.bin': 8000,
+            'Users/Ada/AppData/LocalLow/ExampleGame/Cache/item': 7000,
+            'Users/Ada/AppData/Local/Google/Chrome/User Data/Default/Cache/data': 6000,
+            'Users/Ada/AppData/Local/ExampleService/Cache/data.bin': 5000,
+            'Users/Ada/AppData/Local/ExampleProgram/Cache/worker.exe': 4000,
+            'Users/Ada/AppData/Local/NVIDIA/Example/Cache/blob': 3500,
+            'Users/Ada/AppData/Local/ExampleDriver/Cache/driver.sys': 3000,
+            'Users/Ada/AppData/Local/ExampleCredentials/Cache/.env': 2900,
+            'Users/Ada/AppData/Local/Microsoft/Windows/Foo/Cache/state': 2800,
+            'Users/Ada/Projects/Cache/notes.txt': 2700,
+            'Backup/Users/Ada/AppData/Local/Example/Cache/notes': 2690,
+            'Windows/System32/Cache/system.bin': 2600,
+            'Program Files/Tool/Cache/file': 2500,
+            'Users/Bob/AppData/Local/Temp/driver.sys': 2400,
+        }, drive='C:')
+        blocked = (r'C:\Users\Ada\AppData\Local\ExampleService\Cache\data.bin',)
+        with patch.dict(os.environ, {'SystemRoot': r'C:\Windows'}):
+            rows = find_cleanup_suggestions(result, limit=None, minimum=1, cache_only=True,
+                                            blocked_paths=blocked)
+            normal = find_cleanup_suggestions(result, limit=None, minimum=1, blocked_paths=blocked)
+        self.assertEqual([item.allocated for item in rows], [12000, 10000, 9000, 8000, 7000, 6000])
+        self.assertEqual([item.action for item in rows[1:5]], ['windows_cache', 'review', 'review', 'review'])
+        self.assertEqual([item.allocated for item in rows if direct_cache_allowed(item)], [6000])
+        self.assertEqual([item.allocated for item in normal], [12000, 6000])
+
+    def test_new_possible_parent_does_not_hide_the_existing_browser_cache(self):
+        from unittest.mock import patch
+        from sage.services.cleanup import direct_cache_allowed
+        from test_removal_inventory import scan
+
+        result = scan({
+            'Users/Ada/AppData/Local/Microsoft/Edge/User Data/ShaderCache/GPUCache/shader': 9500,
+            'Users/Ada/AppData/Local/Microsoft/Edge/User Data/ShaderCache/cache-index': 500,
+            'Users/Ada/AppData/Local/ExampleApp/Shared/Cache/blob': 8000,
+        }, drive='C:')
+        with patch.dict(os.environ, {'SystemRoot': r'C:\Windows'}):
+            rows = find_cleanup_suggestions(result, limit=None, minimum=1, cache_only=True)
+        self.assertEqual([item.allocated for item in rows], [9500, 8000])
+        self.assertTrue(rows[0].path.endswith(r'ShaderCache\GPUCache'))
+        self.assertTrue(direct_cache_allowed(rows[0]))
+        self.assertFalse(direct_cache_allowed(rows[1]))
+
     def test_secondary_scope_keeps_clean_cache_and_excludes_programs_and_registered_services(self):
         from unittest.mock import patch
         from sage.services.conversation import DriveAssistant

@@ -550,6 +550,7 @@ class Composer(QTextEdit):
         self.submit = submit
         self._suggest = suggest
         self._fragment = None
+        self._suggestion_limit = 8
         self._armed = False
         self._applying = False
         self._alt_completion = False
@@ -583,7 +584,7 @@ class Composer(QTextEdit):
             return
         self._timer.start()
 
-    def _refresh_suggestions(self):
+    def _refresh_suggestions(self, *, more=False):
         if self._applying or self._suggest is None or not self._alt_completion:
             self._popup.hide()
             self._armed = False
@@ -592,21 +593,29 @@ class Composer(QTextEdit):
         if cursor.hasSelection():
             self._popup.hide()
             return
-        fragment, rows = self._suggest(self.toPlainText(), cursor.position())
+        previous_limit = self._suggestion_limit
+        self._suggestion_limit = previous_limit + 32 if more else 8
+        fragment, rows = self._suggest(self.toPlainText(), cursor.position(),
+                                       limit=self._suggestion_limit + 1)
         self._fragment = fragment
         self._armed = False
         self._popup.clear()
         if not rows:
             self._popup.hide()
             return
-        for row in rows:
+        for row in rows[:self._suggestion_limit]:
             item = QListWidgetItem(row.path)
             item.setData(Qt.ItemDataRole.UserRole, row.path)
             item.setToolTip(row.path)
             self._popup.addItem(item)
+        if len(rows) > self._suggestion_limit:
+            self._popup.addItem(QListWidgetItem("Show more matches…"))
         self._place_suggestions()
         self._popup.raise_()
         self._popup.show()
+        if more:
+            self._popup.setCurrentRow(min(previous_limit, self._popup.count() - 1))
+            self._armed = True
 
     def _place_suggestions(self):
         parent = self._popup.parentWidget()
@@ -619,7 +628,10 @@ class Composer(QTextEdit):
 
     def _accept_item(self, item):
         path = item.data(Qt.ItemDataRole.UserRole)
-        if not path or self._fragment is None:
+        if self._fragment is None:
+            return
+        if not path:
+            self._refresh_suggestions(more=True)
             return
         updated, position = apply_suggestion(self.toPlainText(), self._fragment, path)
         self._alt_completion = False
@@ -1317,7 +1329,11 @@ class Chat(QWidget):
         if offset == 0:
             suggestions = tuple(sorted(suggestions, key=lambda item: (-item.allocated, item.path.casefold())))
         end = min(offset + DELETION_PAGE_SIZE, len(suggestions))
-        self.write("SAGE", f"C: cache cleanup | Largest first | Showing {offset + 1}-{end} of {len(suggestions)}")
+        heading = f"C: cache cleanup | Largest first | Showing {offset + 1}-{end} of {len(suggestions)}"
+        if offset == 0:
+            browsers = sum(item.title in {"Browser cache", "Firefox cache"} for item in suggestions)
+            heading += f"\nBrowser locations: {browsers} | Other cache and temporary locations: {len(suggestions) - browsers}"
+        self.write("SAGE", heading)
         for item in suggestions[offset:end]:
             self._insert(f"\n\n{item.title} | {format_bytes(item.allocated)}\n{item.path}")
             if direct_cache_allowed(item):

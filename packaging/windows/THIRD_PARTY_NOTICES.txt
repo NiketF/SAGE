@@ -1,0 +1,49 @@
+SAGE - THIRD-PARTY SOFTWARE AND OPEN-SOURCE LICENSES
+
+SAGE's original application code is Copyright (c) 2026 Niket Fuladi and
+licensed under MIT (see LICENSE.md). This license does not relicense
+third-party libraries or Microsoft runtime files. Their own terms apply.
+
+Qt 6.12.0, PySide6 Essentials 6.12.0 and Shiboken6 6.12.0 are used under
+the applicable GNU Lesser General Public License version 3 (LGPLv3)
+terms. Copyright holders and applicable third-party license terms are
+identified in the accompanying licenses/upstream directory and the
+matching upstream source archives. GNU GPLv3 and LGPLv3 texts are included.
+Qt and the Qt logo are trademarks of The Qt Company Ltd.
+
+The matching source archives for the distributed Qt components and
+PySide/Shiboken are provided separately, at no charge, in
+SAGE-Qt-Corresponding-Source.zip alongside the Windows installer on
+the same GitHub release: https://github.com/NiketF/SAGE/releases
+The archive includes upstream URLs and SHA-256 checksums. The upstream
+Qt release directories are:
+https://download.qt.io/official_releases/qt/6.12/6.12.0/submodules/
+https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.12.0-src/
+
+The application is distributed as a PyInstaller one-directory build.
+Qt and Shiboken are separate DLLs and Python extension modules inside
+_internal/PySide6 and _internal/shiboken6. You may modify and replace
+these libraries with compatible x64 builds and debug or reverse-engineer
+the application to make those modifications work. Close SAGE before
+replacing libraries. Copy the entire installed SAGE directory to a
+writable directory if needed, replace the corresponding DLLs/plugins
+and extension modules together, and run SAGE.exe from that directory.
+You may also rebuild the application from the matching SAGE release
+source and packaging instructions, with modified compatible libraries.
+No SAGE license term restricts these LGPL rights.
+Source: https://github.com/NiketF/SAGE
+Qt license guidance: https://www.qt.io/development/open-source-lgpl-obligations
+
+Other components include CPython and its bundled libraries, Tcl/Tk,
+sqlite-vec (MIT or Apache-2.0), Tokenizers (Apache-2.0), PyInstaller
+(with its bootloader exception), and applicable Python dependencies.
+See the installed licenses directory for upstream license and copyright
+materials, version inventory and binary manifest. The Microsoft runtime
+and UCRT files retain their own Microsoft terms. They are not MIT licensed.
+Microsoft redistribution guidance:
+https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files
+
+Mesa llvmpipe (opengl32sw.dll) is provided by the Qt binary distribution;
+its third-party notices are included in the licenses directory.
+The installer is made with Inno Setup (Jordan Russell and Martijn Laan); its license is included with the Windows installer.
+Ollama and model weights are not part of this installer.

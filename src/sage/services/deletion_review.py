@@ -604,7 +604,8 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
             or ((cleanup or entry['kind'] == 'file') and contains_software_payload(evidence.result, entry['frn']))
         )
         recycle = recycle_bin_path(path)
-        credential = (credential_path(path) or bool(
+        credential_target = credential_path(path)
+        credential = (credential_target or bool(
             cleanup and entry['kind'] == 'folder' and contains_credentials(evidence.result, entry['frn'])))
         system_data = (not review_only
                        and any(within(path, root) or within(root, path) for root in system_data_roots))
@@ -672,7 +673,12 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
         route = cleanup_reason = None
         if operation == 'keep':
             if credential:
-                impact = 'You could lose access to accounts or services if removal deletes stored credentials or configuration.'
+                if credential_target:
+                    impact = ('The target name suggests credential or configuration data. If it contains active credentials, '
+                              'removing it could make you lose access to an account or service. The scan did not verify its contents.')
+                else:
+                    impact = ('Some names inside this folder match credential or configuration patterns. '
+                              'The scan did not verify active credentials or account impact. Review the contents individually.')
             if dependencies and cleanup and entry['kind'] != 'drive':
                 impact = 'Keep this item while Windows has a service or driver registered here.'
         elif software_products:
@@ -809,6 +815,7 @@ def review_contents(evidence, scope, policy_for, *, store=None, apps=None, servi
                 'status': status, 'verdict': verdict, 'removal_route': route, 'contents_only': contents_only,
                 'role': purpose or role, 'purpose': purpose, 'impact': impact, 'cleanup_reason': cleanup_reason,
                 'driver_related': driver, 'sensitive_descendants': len(nested), 'service_dependencies': len(dependencies),
+                'credential_name_evidence': ('target' if credential_target else 'descendant') if credential else None,
                 'software_review': bool(software_services), 'personal_data': personal_data,
                 'software_services': software_services[:3],
                 'contents_examples': examples, 'contents_count': len(direct),

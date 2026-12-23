@@ -84,9 +84,9 @@ _RULES = (
     _rule("cache", r"^windows\\serviceprofiles\\networkservice\\appdata\\local\\microsoft\\windows\\deliveryoptimization\\cache$",
           "Delivery Optimization cache", "This matches a Delivery Optimization cache location. Review eligible contents through Windows Storage cleanup.", cache=True, windows_managed=True),
     _rule("temp", r"^windows\\temp$", "Windows temporary files",
-          "Leftovers from installers and system tasks. Files still in use are skipped."),
+          "Leftovers from installers and system tasks. Files still in use are skipped.", cache=True, windows_managed=True),
     _rule("temp", _USER + r"appdata\\local\\temp$", "Your temporary files",
-          "Leftovers from apps and installers. Close apps first; files still in use are skipped."),
+          "Leftovers from apps and installers. Close apps first; files still in use are skipped.", cache=True),
     _rule("minidump|livekernelreports", r"^windows\\(minidump|livekernelreports)$", "Crash dump files",
           "Diagnostic dumps from past crashes. Only useful if you are debugging a crash."),
     _rule("reportarchive|reportqueue", r"^programdata\\microsoft\\windows\\wer\\(reportarchive|reportqueue)$",
@@ -128,6 +128,18 @@ _RULES = (
           "node_modules (project dependencies)",
           "A node_modules folder beside package.json. Preserve source and local changes; verify dependencies and any private packages remain available before removal.",
           contents_only=False, sibling="package.json"),
+)
+
+
+# Additional location/name evidence is for the post-scan display only.
+# It is never enough to authorize clearing an unknown application cache.
+_SCAN_CACHE_RULE = _rule(
+    "cache|caches|cache2|code cache|gpucache|cacheddata|cachestorage|localcache|"
+    "shadercache|shader cache|webcache|diskcache|disk cache|httpcache|http cache",
+    r"^" + _USER + r"appdata\\(?:local|locallow|roaming)\\(?!microsoft\\windows(?:\\|$))[^\\]+\\.+$",
+    "Possible app cache",
+    "This folder has a conventional cache name inside app data. Its contents and recoverability are not verified; do not delete it without checking the owning app.",
+    action="review", cache=True,
 )
 
 
@@ -254,8 +266,11 @@ def find_cleanup_suggestions(
     prefix = len(result.volume.drive) + 1
     secondary = not windows_system_path(result.volume.drive + "\\", include_ancestors=True)
     found: list[CleanupSuggestion] = []
+    scan_only_paths = set()
     # Only reject impossible names here; the original ordered rules decide eligibility.
     rules = [rule for rule in _RULES if not cache_only or rule.cache]
+    if cache_only:
+        rules.append(_SCAN_CACHE_RULE)
     candidate_names = {name for rule in rules for name in rule.names}
     personal = personal_folders()
     scope_key = ntpath.normcase(ntpath.normpath(scope)).rstrip("\\") + "\\" if scope else ""
@@ -303,13 +318,26 @@ def find_cleanup_suggestions(
                     break
                 if record.is_directory and contains_credentials(result, record.frn):
                     break
-                if secondary and contains_software_payload(result, record.frn):
+                if (secondary or rule is _SCAN_CACHE_RULE) and contains_software_payload(result, record.frn):
+                    break
+                if rule is _SCAN_CACHE_RULE and any(other.startswith(key) for other in blocked):
                     break
                 found.append(CleanupSuggestion(
                     path, rule.title, rule.reason, allocated, rule.contents_only,
                     "windows_cache" if inside_windows else rule.action
                 ))
+                if cache_only and (rule is _SCAN_CACHE_RULE or name == "temp"):
+                    scan_only_paths.add(path.casefold() + "\\")
                 break
+    if scan_only_paths:
+        # A newly displayed container must not hide an existing recognized
+        # cache path. Prefer the existing exact cache over a possible parent.
+        known = tuple(s.path.casefold() + "\\" for s in found
+                      if s.path.casefold() + "\\" not in scan_only_paths)
+        found = [s for s in found
+                 if s.path.casefold() + "\\" not in scan_only_paths
+                 or not any((s.path.casefold() + "\\").startswith(other)
+                            or other.startswith(s.path.casefold() + "\\") for other in known)]
     found.sort(key=lambda suggestion: (-suggestion.allocated, suggestion.path.casefold()))
     chosen: list[CleanupSuggestion] = []
     for suggestion in found:
